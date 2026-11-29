@@ -73,7 +73,7 @@ import java.util.concurrent.TimeUnit;
  */
 public class MainActivity extends Activity {
 
-    private static final String VERSION = "0.1";
+    private static final String VERSION = "0.2";
     private static final int REQ_CAMERA = 1;
 
     private TextView out;
@@ -112,28 +112,35 @@ public class MainActivity extends Activity {
 
         LinearLayout buttons = new LinearLayout(this);
         buttons.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout buttons2 = new LinearLayout(this);
+        buttons2.setOrientation(LinearLayout.HORIZONTAL);
         Button bProbe = new Button(this);
         bProbe.setText("Проверка");
+        Button bTest2 = new Button(this);
+        bTest2.setText("Тест 2");
         Button bTorch = new Button(this);
         bTorch.setText("Вспышка");
         Button bShare = new Button(this);
         bShare.setText("Поделиться");
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         buttons.addView(bProbe, lp);
-        buttons.addView(bTorch, new LinearLayout.LayoutParams(lp));
-        buttons.addView(bShare, new LinearLayout.LayoutParams(lp));
+        buttons.addView(bTest2, new LinearLayout.LayoutParams(lp));
+        buttons2.addView(bTorch, new LinearLayout.LayoutParams(lp));
+        buttons2.addView(bShare, new LinearLayout.LayoutParams(lp));
         root.addView(buttons);
+        root.addView(buttons2);
 
         scroll = new ScrollView(this);
         out = new TextView(this);
         out.setTypeface(Typeface.MONOSPACE);
         out.setTextSize(10);
         out.setTextIsSelectable(true);
-        out.setText("Нажмите «Проверка». Займёт около минуты: телефон по очереди откроет камеры, "
-                + "снимет кадр с каждой (кадры появятся в Галерее, папка Scan3DProbe) и замерит датчики. "
-                + "Телефон лучше положить на стол камерой к освещённому предмету.\n\n"
-                + "«Вспышка» — проверка ступеней яркости фонарика (фонарик мигнёт несколько раз). "
-                + "Нажимать после «Проверки»: результат допишется в тот же отчёт.\n");
+        out.setText("«Тест 2» (новое в v0.2): пара камер сразу, команды MediaTek, задержка вспышки, снимки RAW. "
+                + "Около 40 секунд. Телефон неподвижно (на стол или к стене), камерой на предмет в 30–60 см, "
+                + "в комнате не слишком светло — вспышка должна быть заметна. Фонарик будет мигать.\n\n"
+                + "«Проверка» — полный обзор камер и датчиков (как в v0.1).\n"
+                + "«Вспышка» — ступени яркости фонарика; результат допишется в текущий отчёт.\n"
+                + "«Поделиться» — отправить отчёт файлом.\n");
         scroll.addView(out);
         root.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
@@ -150,6 +157,14 @@ public class MainActivity extends Activity {
                 return;
             }
             worker.execute(this::runProbe);
+        });
+        bTest2.setOnClickListener(v -> {
+            if (busy) return;
+            if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
+                return;
+            }
+            worker.execute(this::runTest2);
         });
         bTorch.setOnClickListener(v -> {
             if (busy) return;
@@ -190,7 +205,7 @@ public class MainActivity extends Activity {
         runOnUiThread(() -> out.setText(""));
     }
 
-    private void log(String s) {
+    void log(String s) {
         synchronized (report) {
             report.append(s).append('\n');
         }
@@ -200,12 +215,51 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void section(String name) {
+    void section(String name) {
         log("");
         log("################ " + name + " ################");
     }
 
     // ---------------------------------------------------------------- главный прогон
+
+    private void runTest2() {
+        busy = true;
+        clearUi();
+        try {
+            log("Scan3D зонд v" + VERSION + ", тест 2, " + new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date()));
+            deviceInfo();
+            new Probe2(this, camHandler).run();
+            section("КОНЕЦ ТЕСТА 2");
+        } catch (Throwable t) {
+            log("ФАТАЛЬНАЯ ОШИБКА: " + t);
+        } finally {
+            saveReport();
+            busy = false;
+        }
+    }
+
+    /** Новый файл в Pictures/Scan3DProbe; поток закрывает вызывающий. */
+    OutputStream openPicture(String name, String mime) throws java.io.IOException {
+        ContentValues cv = new ContentValues();
+        cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+        cv.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+        cv.put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/Scan3DProbe");
+        Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+        if (uri == null) throw new java.io.IOException("Галерея не приняла файл " + name);
+        OutputStream os = getContentResolver().openOutputStream(uri);
+        if (os == null) throw new java.io.IOException("нет потока записи для " + name);
+        return os;
+    }
+
+    boolean savePicture(String name, String mime, byte[] data) {
+        try (OutputStream os = openPicture(name, mime)) {
+            os.write(data);
+            return true;
+        } catch (Throwable t) {
+            log("ошибка сохранения " + name + ": " + t);
+            return false;
+        }
+    }
 
     private void runProbe() {
         busy = true;
@@ -923,7 +977,7 @@ public class MainActivity extends Activity {
 
     // ---------------------------------------------------------------- сохранение и отправка
 
-    private static String stamp() {
+    static String stamp() {
         return new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
     }
 
