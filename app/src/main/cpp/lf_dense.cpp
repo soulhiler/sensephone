@@ -1,0 +1,387 @@
+#include "lf_dense.h"
+
+#include <chrono>
+#include <cstdio>
+
+namespace lf {
+
+static double nowMs() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool computeDepth(const DepthView& ref, const std::vector<const DepthView*>& src, float dmin, float dmax,
+                  const DenseParams& prm, ImgF& depth, DenseStats& st) {
+    const double t0 = nowMs();
+    const int w = ref.gray.w, h = ref.gray.h, N = w * h, nd = prm.nd, r = prm.r;
+    depth.alloc(w, h);
+    st = DenseStats();
+    if (src.empty() || dmin <= 0 || dmax <= dmin * 1.05f) return false;
+    const float area = (float)((2 * r + 1) * (2 * r + 1));
+
+    // окрестности опорного кадра: среднее и разброс яркости
+    std::vector<float> tmp, S1(N), S2(N), I2(N);
+    for (int i = 0; i < N; i++) I2[i] = ref.gray.d[i] * ref.gray.d[i];
+    boxSum(ref.gray.d.data(), S1.data(), w, h, r, tmp);
+    boxSum(I2.data(), S2.data(), w, h, r, tmp);
+    std::vector<float> mr(N), vr(N);
+    std::vector<uint8_t> okRef(N, 0);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            int i = y * w + x;
+            mr[i] = S1[i] / area;
+            vr[i] = std::max(0.f, S2[i] / area - mr[i] * mr[i]);
+            okRef[i] = (x >= r && y >= r && x < w - r && y < h - r && vr[i] > prm.minStd * prm.minStd) ? 1 : 0;
+        }
+
+    const float id0 = 1.f / dmax, id1 = 1.f / dmin, step = (id1 - id0) / (nd - 1);
+    std::vector<uint8_t> C((size_t)N * nd, 100);
+    const M3 KrInv = M3::rows(1.0 / ref.K.fx, 0, -ref.K.cx / ref.K.fx, 0, 1.0 / ref.K.fy, -ref.K.cy / ref.K.fy, 0, 0, 1);
+
+    parallelFor(nd, prm.threads, [&](int k0, int k1) {
+        std::vector<float> W(N), W2(N), RW(N), SW(N), SW2(N), SRW(N), csum(N), tmpl;
+        std::vector<uint8_t> ccnt(N), bad(N);
+        const float* Ir = ref.gray.d.data();
+        for (int k = k0; k < k1; k++) {
+            const float idk = id0 + step * k;
+            std::fill(csum.begin(), csum.end(), 0.f);
+            std::fill(ccnt.begin(), ccnt.end(), 0);
+            for (const DepthView* s : src) {
+                // X_s = (R_sr + t_sr nᵀ · 1/z) X_r для плоскости z = const в опорной камере
+                M3 Rsr = s->P.R * ref.P.R.t();
+                V3 tsr = s->P.t - Rsr * ref.P.t;
+                M3 A = Rsr;
+                A(0, 2) += tsr.x * idk;
+                A(1, 2) += tsr.y * idk;
+                A(2, 2) += tsr.z * idk;
+                const M3 Ks = M3::rows(s->K.fx, 0, s->K.cx, 0, s->K.fy, s->K.cy, 0, 0, 1);
+                const M3 Hd = Ks * A * KrInv;
+                float H[9];
+                for (int q = 0; q < 9; q++) H[q] = (float)Hd.m[q];
+                const ImgF& Is = s->gray;
+                const int sw = Is.w;
+                // отступ от края источника: окно сравнения должно целиком лежать в кадре
+                const float lo = (float)(r + 1), hix = (float)(Is.w - 2 - r), hiy = (float)(Is.h - 2 - r);
+                for (int y = 0; y < h; y++) {
+                    float hx = H[1] * y + H[2], hy = H[4] * y + H[5], hz = H[7] * y + H[8];
+                    const float* ir = Ir + (size_t)y * w;
+                    float* wv = &W[(size_t)y * w];
+                    float* w2 = &W2[(size_t)y * w];
+                    float* rw = &RW[(size_t)y * w];
+                    uint8_t* bd = &bad[(size_t)y * w];
+                    for (int x = 0; x < w; x++) {
+                        float pz = hz + H[6] * x;
+                        float v = 0;
+                        uint8_t b = 1;
+                        if (pz > 1e-6f) {
+                            float iz = 1.f / pz;
+                            float qx = (hx + H[0] * x) * iz, qy = (hy + H[3] * x) * iz;
+                            if (qx >= 0 && qy >= 0 && qx < sw - 1 && qy < Is.h - 1) {
+                                int x0 = (int)qx, y0 = (int)qy;
+                                float ax = qx - x0, ay = qy - y0;
+                                const float* p = &Is.d[(size_t)y0 * sw + x0];
+                                float a = p[0] + ax * (p[1] - p[0]);
+                                float c = p[sw] + ax * (p[sw + 1] - p[sw]);
+                                v = a + ay * (c - a);
+                                b = (qx < lo || qy < lo || qx > hix || qy > hiy) ? 1 : 0;
+                            }
+                        }
+                        wv[x] = v;
+                        w2[x] = v * v;
+                        rw[x] = v * ir[x];
+                        bd[x] = b;
+                    }
+                }
+                boxSum3(W.data(), W2.data(), RW.data(), SW.data(), SW2.data(), SRW.data(), w, h, r, tmpl);
+                for (int i = 0; i < N; i++) {
+                    if (!okRef[i] || bad[i]) continue;
+                    float mw = SW[i] / area;
+                    float vw = SW2[i] / area - mw * mw;
+                    if (vw < prm.minStd * prm.minStd * 0.25f) continue;
+                    float cov = SRW[i] / area - mr[i] * mw;
+                    float zn = cov / std::sqrt(vr[i] * vw);
+                    csum[i] += 1.f - zn;
+                    ccnt[i]++;
+                }
+            }
+            for (int i = 0; i < N; i++) {
+                if (!ccnt[i]) continue;
+                float c = csum[i] / ccnt[i];
+                C[(size_t)i * nd + k] = (uint8_t)std::min(200.f, std::max(0.f, c * 100.f + 0.5f));
+            }
+        }
+    });
+
+    const double tCost = nowMs();
+    // полуглобальное сглаживание по четырём направлениям
+    std::vector<uint16_t> S((size_t)N * nd, 0);
+    const int P1 = prm.P1, P2 = prm.P2;
+    auto path = [&](int start, int stride, int len) {
+        std::vector<uint16_t> Lp(nd), Lc(nd);
+        uint16_t minP = 0;
+        for (int s = 0; s < len; s++) {
+            size_t p = (size_t)(start + s * stride);
+            const uint8_t* c = &C[p * nd];
+            uint16_t* acc = &S[p * nd];
+            uint16_t mn = 65535;
+            if (s == 0) {
+                for (int d = 0; d < nd; d++) { Lc[d] = c[d]; mn = std::min(mn, Lc[d]); }
+            } else {
+                for (int d = 0; d < nd; d++) {
+                    int best = Lp[d];
+                    if (d > 0) best = std::min(best, Lp[d - 1] + P1);
+                    if (d < nd - 1) best = std::min(best, Lp[d + 1] + P1);
+                    best = std::min(best, minP + P2);
+                    int v = c[d] + best - minP;
+                    Lc[d] = (uint16_t)v;
+                    mn = std::min<uint16_t>(mn, Lc[d]);
+                }
+            }
+            for (int d = 0; d < nd; d++) acc[d] = (uint16_t)std::min(65535, acc[d] + Lc[d]);
+            std::swap(Lp, Lc);
+            minP = mn;
+        }
+    };
+    parallelFor(h, prm.threads, [&](int a, int b) {
+        for (int y = a; y < b; y++) { path(y * w, 1, w); path(y * w + w - 1, -1, w); }
+    });
+    parallelFor(w, prm.threads, [&](int a, int b) {
+        for (int x = a; x < b; x++) { path(x, w, h); path((h - 1) * w + x, -w, h); }
+    });
+
+    const double tSgm = nowMs();
+    st.msCost = tCost - t0;
+    st.msSgm = tSgm - tCost;
+    // лучшая глубина в каждой точке и проверка уверенности
+    ImgF raw;
+    raw.alloc(w, h);
+    for (int i = 0; i < N; i++) {
+        if (!okRef[i]) continue;
+        const uint16_t* s = &S[(size_t)i * nd];
+        int b = 0;
+        for (int d = 1; d < nd; d++) if (s[d] < s[b]) b = d;
+        if (b == 0 || b == nd - 1) continue;
+        if (C[(size_t)i * nd + b] > prm.maxCost * 100) continue;
+        int sec = 65535;
+        for (int d = 0; d < nd; d++) if (std::abs(d - b) > 1) sec = std::min(sec, (int)s[d]);
+        if (s[b] >= prm.uniq * sec) continue;
+        float c0 = s[b - 1], c1 = s[b], c2 = s[b + 1];
+        float den = c0 - 2 * c1 + c2;
+        float off = den > 0 ? 0.5f * (c0 - c2) / den : 0.f;
+        float idv = id0 + step * (b + std::max(-0.5f, std::min(0.5f, off)));
+        if (idv > 0) raw.d[i] = 1.f / idv;
+    }
+    // чистка: медиана 3×3 и удаление одиночных точек
+    int valid = 0;
+    for (int y = 1; y < h - 1; y++)
+        for (int x = 1; x < w - 1; x++) {
+            float c = raw.at(x, y);
+            if (c <= 0) continue;
+            float nb[9];
+            int n = 0;
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++) {
+                    float v = raw.at(x + dx, y + dy);
+                    if (v > 0) nb[n++] = v;
+                }
+            if (n < 6) continue;
+            std::nth_element(nb, nb + n / 2, nb + n);
+            float med = nb[n / 2];
+            if (std::fabs(c - med) > 0.02f * med) continue;
+            depth.d[(size_t)y * w + x] = med;
+            valid++;
+        }
+    st.valid = valid;
+    st.ms = nowMs() - t0;
+    return valid > 0;
+}
+
+// ---------------------------------------------------------------- объём
+
+void Volume::init(const V3& center, double side, int n) {
+    N = n;
+    vox = (float)(side / n);
+    org = center - V3(side, side, side) * 0.5;
+    tsdf_.assign((size_t)N * N * N, 1.f);
+    w_.assign((size_t)N * N * N, 0);
+    col_.assign((size_t)N * N * N * 3, 0);
+    ready = true;
+}
+
+size_t Volume::observed() const {
+    size_t c = 0;
+    for (uint8_t v : w_) c += v > 0;
+    return c;
+}
+
+void Volume::integrate(const ImgF& depth, const std::vector<uint8_t>& rgb, const Cam& K, const Pose& P, float trunc,
+                       int threads) {
+    if (!ready) return;
+    const int dw = depth.w, dh = depth.h;
+    const V3 ax = V3(P.R(0, 0), P.R(1, 0), P.R(2, 0)) * vox; // шаг по x объёма в координатах камеры
+    parallelFor(N, threads, [&](int z0, int z1) {
+        for (int z = z0; z < z1; z++)
+            for (int y = 0; y < N; y++) {
+                V3 base = org + V3(0.5 * vox, (y + 0.5) * vox, (z + 0.5) * vox);
+                V3 Xc = P.toCam(base);
+                for (int x = 0; x < N; x++, Xc += ax) {
+                    if (Xc.z < 0.02) continue;
+                    double u = K.fx * Xc.x / Xc.z + K.cx, v = K.fy * Xc.y / Xc.z + K.cy;
+                    int iu = (int)std::lround(u), iv = (int)std::lround(v);
+                    if (iu < 0 || iv < 0 || iu >= dw || iv >= dh) continue;
+                    float d = depth.d[(size_t)iv * dw + iu];
+                    if (d <= 0) continue;
+                    float sdf = d - (float)Xc.z;
+                    if (sdf < -trunc) continue;
+                    float tn = std::min(1.f, sdf / trunc);
+                    size_t i = at(x, y, z);
+                    float wo = w_[i];
+                    tsdf_[i] = (tsdf_[i] * wo + tn) / (wo + 1);
+                    if (sdf < trunc) {
+                        const uint8_t* c = &rgb[((size_t)iv * dw + iu) * 3];
+                        uint8_t* cc = &col_[i * 3];
+                        float wc = std::min(wo, 20.f);
+                        for (int k = 0; k < 3; k++) cc[k] = (uint8_t)((cc[k] * wc + c[k]) / (wc + 1) + 0.5f);
+                    }
+                    if (w_[i] < 100) w_[i]++;
+                }
+            }
+    });
+}
+
+void Volume::extract(Mesh& out, int minW) const {
+    out.v.clear();
+    out.f.clear();
+    if (!ready) return;
+    const int M = N - 1;
+    vid_.assign((size_t)M * M * M, -1);
+    static const int E[12][2] = {{0, 1}, {2, 3}, {4, 5}, {6, 7}, {0, 2}, {1, 3}, {4, 6}, {5, 7}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+    for (int z = 0; z < M; z++)
+        for (int y = 0; y < M; y++)
+            for (int x = 0; x < M; x++) {
+                float f[8];
+                size_t ix[8];
+                bool ok = true;
+                int mask = 0;
+                for (int c = 0; c < 8; c++) {
+                    ix[c] = at(x + (c & 1), y + ((c >> 1) & 1), z + ((c >> 2) & 1));
+                    if (w_[ix[c]] < minW) { ok = false; break; }
+                    f[c] = tsdf_[ix[c]];
+                    if (f[c] < 0) mask |= 1 << c;
+                }
+                if (!ok || mask == 0 || mask == 255) continue;
+                double px = 0, py = 0, pz = 0;
+                int ne = 0;
+                for (auto& e : E) {
+                    int a = e[0], b = e[1];
+                    if ((f[a] < 0) == (f[b] < 0)) continue;
+                    double t = f[a] / (f[a] - f[b]);
+                    double ax_ = a & 1, ay = (a >> 1) & 1, az = (a >> 2) & 1;
+                    double bx = b & 1, by = (b >> 1) & 1, bz = (b >> 2) & 1;
+                    px += ax_ + (bx - ax_) * t;
+                    py += ay + (by - ay) * t;
+                    pz += az + (bz - az) * t;
+                    ne++;
+                }
+                px /= ne; py /= ne; pz /= ne;
+                double gx = (f[1] + f[3] + f[5] + f[7]) - (f[0] + f[2] + f[4] + f[6]);
+                double gy = (f[2] + f[3] + f[6] + f[7]) - (f[0] + f[1] + f[4] + f[5]);
+                double gz = (f[4] + f[5] + f[6] + f[7]) - (f[0] + f[1] + f[2] + f[3]);
+                V3 nrm = normalized(V3(gx, gy, gz));
+                float cr = 0, cg = 0, cb = 0, cw = 0;
+                for (int c = 0; c < 8; c++) {
+                    float wgt = std::fabs(f[c]) < 1.f ? 1.f - std::fabs(f[c]) + 0.05f : 0.05f;
+                    cr += col_[ix[c] * 3] * wgt;
+                    cg += col_[ix[c] * 3 + 1] * wgt;
+                    cb += col_[ix[c] * 3 + 2] * wgt;
+                    cw += wgt;
+                }
+                vid_[((size_t)z * M + y) * M + x] = (int32_t)(out.v.size() / 9);
+                V3 P = org + V3((x + px + 0.5) * vox, (y + py + 0.5) * vox, (z + pz + 0.5) * vox);
+                float vv[9] = {(float)P.x, (float)P.y, (float)P.z, (float)nrm.x, (float)nrm.y, (float)nrm.z,
+                               cr / cw / 255.f, cg / cw / 255.f, cb / cw / 255.f};
+                out.v.insert(out.v.end(), vv, vv + 9);
+            }
+    auto cell = [&](int x, int y, int z) -> int32_t {
+        if (x < 0 || y < 0 || z < 0 || x >= M || y >= M || z >= M) return -1;
+        return vid_[((size_t)z * M + y) * M + x];
+    };
+    auto emit = [&](int32_t a, int32_t b, int32_t c, int32_t d, const V3& outward) {
+        if (a < 0 || b < 0 || c < 0 || d < 0) return;
+        auto P = [&](int32_t i) { return V3(out.v[i * 9], out.v[i * 9 + 1], out.v[i * 9 + 2]); };
+        V3 n = cross(P(b) - P(a), P(c) - P(a));
+        if (dot(n, outward) < 0) { std::swap(b, d); }
+        // короткая диагональ — ровнее
+        if (norm(P(a) - P(c)) <= norm(P(b) - P(d))) {
+            uint32_t t[6] = {(uint32_t)a, (uint32_t)b, (uint32_t)c, (uint32_t)a, (uint32_t)c, (uint32_t)d};
+            out.f.insert(out.f.end(), t, t + 6);
+        } else {
+            uint32_t t[6] = {(uint32_t)a, (uint32_t)b, (uint32_t)d, (uint32_t)b, (uint32_t)c, (uint32_t)d};
+            out.f.insert(out.f.end(), t, t + 6);
+        }
+    };
+    for (int z = 0; z < N; z++)
+        for (int y = 0; y < N; y++)
+            for (int x = 0; x < N; x++) {
+                size_t i0 = at(x, y, z);
+                if (w_[i0] < minW) continue;
+                float f0 = tsdf_[i0];
+                if (x + 1 < N) {
+                    size_t i1 = at(x + 1, y, z);
+                    if (w_[i1] >= minW && (f0 < 0) != (tsdf_[i1] < 0))
+                        emit(cell(x, y - 1, z - 1), cell(x, y, z - 1), cell(x, y, z), cell(x, y - 1, z), V3(tsdf_[i1] - f0, 0, 0));
+                }
+                if (y + 1 < N) {
+                    size_t i1 = at(x, y + 1, z);
+                    if (w_[i1] >= minW && (f0 < 0) != (tsdf_[i1] < 0))
+                        emit(cell(x - 1, y, z - 1), cell(x, y, z - 1), cell(x, y, z), cell(x - 1, y, z), V3(0, tsdf_[i1] - f0, 0));
+                }
+                if (z + 1 < N) {
+                    size_t i1 = at(x, y, z + 1);
+                    if (w_[i1] >= minW && (f0 < 0) != (tsdf_[i1] < 0))
+                        emit(cell(x - 1, y - 1, z), cell(x, y - 1, z), cell(x, y, z), cell(x - 1, y, z), V3(0, 0, tsdf_[i1] - f0));
+                }
+            }
+}
+
+bool writePlyMesh(const Mesh& m, const std::string& path) {
+    FILE* fp = std::fopen(path.c_str(), "wb");
+    if (!fp) return false;
+    std::fprintf(fp,
+                 "ply\nformat binary_little_endian 1.0\ncomment Scan3D live model (metres, scale from focus)\n"
+                 "element vertex %d\nproperty float x\nproperty float y\nproperty float z\n"
+                 "property float nx\nproperty float ny\nproperty float nz\n"
+                 "property uchar red\nproperty uchar green\nproperty uchar blue\n"
+                 "element face %d\nproperty list uchar int vertex_indices\nend_header\n",
+                 m.nv(), m.nf());
+    for (int i = 0; i < m.nv(); i++) {
+        const float* v = &m.v[(size_t)i * 9];
+        std::fwrite(v, 4, 6, fp);
+        uint8_t c[3] = {(uint8_t)std::min(255.f, v[6] * 255.f + 0.5f), (uint8_t)std::min(255.f, v[7] * 255.f + 0.5f),
+                        (uint8_t)std::min(255.f, v[8] * 255.f + 0.5f)};
+        std::fwrite(c, 1, 3, fp);
+    }
+    for (int i = 0; i < m.nf(); i++) {
+        uint8_t n = 3;
+        int32_t t[3] = {(int32_t)m.f[i * 3], (int32_t)m.f[i * 3 + 1], (int32_t)m.f[i * 3 + 2]};
+        std::fwrite(&n, 1, 1, fp);
+        std::fwrite(t, 4, 3, fp);
+    }
+    std::fclose(fp);
+    return true;
+}
+
+bool writePlyPoints(const std::vector<float>& p, const std::string& path) {
+    FILE* fp = std::fopen(path.c_str(), "w");
+    if (!fp) return false;
+    int n = (int)(p.size() / 6);
+    std::fprintf(fp, "ply\nformat ascii 1.0\nelement vertex %d\nproperty float x\nproperty float y\nproperty float z\n"
+                     "property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n", n);
+    for (int i = 0; i < n; i++) {
+        const float* v = &p[(size_t)i * 6];
+        std::fprintf(fp, "%.5f %.5f %.5f %d %d %d\n", v[0], v[1], v[2], (int)(v[3] * 255), (int)(v[4] * 255), (int)(v[5] * 255));
+    }
+    std::fclose(fp);
+    return true;
+}
+
+} // namespace lf

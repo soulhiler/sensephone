@@ -39,10 +39,14 @@ import android.view.HapticFeedbackConstants;
 import android.view.Surface;
 import android.view.TextureView;
 import android.view.WindowManager;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import java.io.File;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -75,8 +79,18 @@ public class CaptureActivity extends Activity implements SensorEventListener {
 
     // ---- интерфейс
     private AspectTextureView preview;
-    private CloudView live3d;          // живое облако поверх просмотра
+    private CloudView live3d;          // запасной путь: облако по снимкам (если своя библиотека не загрузилась)
     private LiveRecon live;
+    private LiveView liveMesh;         // своя живая модель по видео
+    private TrackOverlay overlay;      // точки слежения поверх изображения камеры
+    private volatile LiveFusion lf;
+    private volatile int meshVer;
+    private volatile boolean meshPulling;
+    private volatile double[] volShown;
+    private final ExecutorService meshPull = Executors.newSingleThreadExecutor();
+    private volatile String liveSaved = "";
+    private volatile boolean photosOn = false; // снимки для точного расчёта вдобавок к живой модели
+    private Button bPhotos;
     private volatile String liveNote = "";
     private TextView status;
     private Button bStart, bShot, bTorch;
@@ -91,9 +105,14 @@ public class CaptureActivity extends Activity implements SensorEventListener {
     private CameraCharacteristics cc;
     private volatile CameraDevice dev;
     private volatile CameraCaptureSession ss;
-    private ImageReader jpeg;
+    private ImageReader jpeg, yuv;
     private Surface prevSurface;
-    private Size jpegSize, prevSize;
+    private Size jpegSize, prevSize, yuvSize;
+    private HandlerThread yuvThread;
+    private Handler yuvH;
+    private int sensorOrient = 90;
+    private double yfx, yfy, ycx, ycy;  // калибровка для видео 640×480
+    private volatile long skewNs;
     private double fx = 3356.56, fy = 3356.56, cx = 2312, cy = 1736; // уточняются из характеристик камеры
     private volatile TotalCaptureResult lastPrev;
     private volatile boolean torch;
@@ -148,13 +167,25 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         android.widget.FrameLayout box = new android.widget.FrameLayout(this);
         box.addView(preview, new android.widget.FrameLayout.LayoutParams(
                 android.widget.FrameLayout.LayoutParams.MATCH_PARENT, android.widget.FrameLayout.LayoutParams.WRAP_CONTENT));
-        live3d = new CloudView(this, true);
-        live3d.setZOrderOnTop(true); // окно облака поверх изображения камеры
-        android.widget.FrameLayout.LayoutParams lp3 = new android.widget.FrameLayout.LayoutParams(dp(170), dp(170),
+        overlay = new TrackOverlay(this, preview);
+        box.addView(overlay, new android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT, android.widget.FrameLayout.LayoutParams.MATCH_PARENT));
+        int side = (int) (getResources().getDisplayMetrics().widthPixels * 0.5f);
+        android.widget.FrameLayout.LayoutParams lp3 = new android.widget.FrameLayout.LayoutParams(
+                LiveFusion.available ? side : dp(170), LiveFusion.available ? side : dp(170),
                 android.view.Gravity.TOP | android.view.Gravity.END);
-        lp3.setMargins(dp(6), dp(6), dp(6), dp(6));
-        box.addView(live3d, lp3);
-        live3d.setVisibility(android.view.View.INVISIBLE);
+        lp3.setMargins(dp(4), dp(4), dp(4), dp(4));
+        if (LiveFusion.available) {
+            liveMesh = new LiveView(this);
+            liveMesh.setZOrderOnTop(true); // окно модели поверх изображения камеры
+            box.addView(liveMesh, lp3);
+            liveMesh.setVisibility(android.view.View.INVISIBLE);
+        } else {
+            live3d = new CloudView(this, true);
+            live3d.setZOrderOnTop(true);
+            box.addView(live3d, lp3);
+            live3d.setVisibility(android.view.View.INVISIBLE);
+        }
         root.addView(box, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         live = new LiveRecon(this, new LiveRecon.Listener() {
             @Override
@@ -199,8 +230,21 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         LinearLayout row2 = new LinearLayout(this);
         Button bProcess = new Button(this);
         bProcess.setText("Расчёт");
-        row2.addView(bProcess, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 2f));
+        bPhotos = new Button(this);
+        bPhotos.setText("Фото: нет");
+        row2.addView(bProcess, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        row2.addView(bPhotos, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         row2.addView(bProbe, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        if (!LiveFusion.available) {
+            photosOn = true; // без своей библиотеки остаётся только съёмка снимками
+            bPhotos.setText("Фото: да");
+            bPhotos.setEnabled(false);
+        }
+        bPhotos.setOnClickListener(v -> {
+            if (scanning) return;
+            photosOn = !photosOn;
+            bPhotos.setText(photosOn ? "Фото: да" : "Фото: нет");
+        });
         root.addView(row2);
         bProcess.setOnClickListener(v -> {
             if (scanning) return;
@@ -237,6 +281,9 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         sensThread = new HandlerThread("cap-sens");
         sensThread.start();
         sensH = new Handler(sensThread.getLooper());
+        yuvThread = new HandlerThread("cap-yuv");
+        yuvThread.start();
+        yuvH = new Handler(yuvThread.getLooper());
 
         preview.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override
@@ -263,7 +310,8 @@ public class CaptureActivity extends Activity implements SensorEventListener {
     protected void onResume() {
         super.onResume();
         resumed = true;
-        live3d.onResume();
+        if (live3d != null) live3d.onResume();
+        if (liveMesh != null) liveMesh.onResume();
         Sensor g = sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
         Sensor rv = sm.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR);
         if (g != null) sm.registerListener(this, g, SensorManager.SENSOR_DELAY_FASTEST, sensH);
@@ -281,12 +329,18 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             bStart.setText("Старт");
             bTorch.setEnabled(true);
             final String path = scanPath, name = scanName;
-            writer.execute(() -> writeMeta(path, name, 0));
+            final LiveFusion f = lf;
+            lf = null;
+            writer.execute(() -> {
+                writeMeta(path, name, 0);
+                if (f != null) finishLive(f, path, name);
+            });
         }
         sm.unregisterListener(this);
         camH.post(this::closeCamera);
         live.cancel();
-        live3d.onPause();
+        if (live3d != null) live3d.onPause();
+        if (liveMesh != null) liveMesh.onPause();
         super.onPause();
     }
 
@@ -294,6 +348,8 @@ public class CaptureActivity extends Activity implements SensorEventListener {
     protected void onDestroy() {
         camThread.quitSafely();
         sensThread.quitSafely();
+        yuvThread.quitSafely();
+        meshPull.shutdown();
         writer.shutdown(); // дописать то, что в очереди, и остановиться
         super.onDestroy();
     }
@@ -338,6 +394,31 @@ public class CaptureActivity extends Activity implements SensorEventListener {
                 cx = k[2] * s;
                 cy = k[3] * s;
             }
+            Integer so = cc.get(CameraCharacteristics.SENSOR_ORIENTATION);
+            sensorOrient = so == null ? 90 : so;
+            yuvSize = pickYuv(map.getOutputSizes(ImageFormat.YUV_420_888));
+            double ys = (double) yuvSize.getWidth() / jpegSize.getWidth();
+            yfx = fx * ys;
+            yfy = fy * ys;
+            ycx = (cx + 0.5) * ys - 0.5;
+            ycy = (cy + 0.5) * ys - 0.5;
+            yuv = ImageReader.newInstance(yuvSize.getWidth(), yuvSize.getHeight(), ImageFormat.YUV_420_888, 3);
+            yuv.setOnImageAvailableListener(r -> {
+                Image im = null;
+                try {
+                    im = r.acquireLatestImage();
+                    if (im == null) return;
+                    LiveFusion f = lf;
+                    if (f != null && scanning) {
+                        // середина выдержки и считывания строк — по тем же часам, что гироскоп
+                        f.frame(im, im.getTimestamp() + lockedExp / 2 + skewNs / 2);
+                    }
+                } catch (Throwable t) {
+                    camError = "видео: " + t;
+                } finally {
+                    if (im != null) im.close();
+                }
+            }, yuvH);
             ui.post(() -> preview.setAspect(prevSize.getHeight(), prevSize.getWidth())); // портрет: ширина:высота = 3:4
             jpeg = ImageReader.newInstance(jpegSize.getWidth(), jpegSize.getHeight(), ImageFormat.JPEG, BURST + 1);
             jpeg.setOnImageAvailableListener(r -> {
@@ -404,7 +485,8 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             st.setDefaultBufferSize(prevSize.getWidth(), prevSize.getHeight());
             prevSurface = new Surface(st);
             SessionConfiguration sc = new SessionConfiguration(SessionConfiguration.SESSION_REGULAR,
-                    Arrays.asList(new OutputConfiguration(prevSurface), new OutputConfiguration(jpeg.getSurface())),
+                    Arrays.asList(new OutputConfiguration(prevSurface), new OutputConfiguration(jpeg.getSurface()),
+                            new OutputConfiguration(yuv.getSurface())),
                     camH::post, new CameraCaptureSession.StateCallback() {
                 @Override
                 public void onConfigured(CameraCaptureSession s) {
@@ -436,6 +518,8 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         dev = null;
         if (jpeg != null) jpeg.close();
         jpeg = null;
+        if (yuv != null) yuv.close();
+        yuv = null;
         if (prevSurface != null) prevSurface.release();
         prevSurface = null;
     }
@@ -444,6 +528,8 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         @Override
         public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest rq, TotalCaptureResult r) {
             lastPrev = r;
+            Long sk = r.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW);
+            if (sk != null) skewNs = sk;
         }
     };
 
@@ -522,23 +608,56 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         lockedIso = (int) Math.max(isoR == null ? 50 : isoR.getLower(), Math.min(pl[1], isoR == null ? ISO_MAX : isoR.getUpper()));
         dark = pl[2] == 1;
         lockedFocus = f;
+        scanName = "scan_" + MainActivity.stamp();
+        scanPath = "Download/Scan3D/" + scanName;
+        liveSaved = "";
+        if (LiveFusion.available) {
+            File root = new File(getFilesDir(), "live");
+            deleteRec(root); // прошлые рабочие файлы уже скопированы в Загрузки
+            File dir = new File(root, scanName);
+            dir.mkdirs();
+            double focusM = lockedFocus > 0.05f ? 1.0 / lockedFocus : 0;
+            LiveFusion lfn = new LiveFusion(yuvSize.getWidth(), yuvSize.getHeight(), yfx, yfy, ycx, ycy, focusM, sensorOrient,
+                    dir.getAbsolutePath());
+            float[] q;
+            synchronized (qLock) {
+                q = qNow.clone();
+            }
+            // «вверх» в осях телефона: третья строка матрицы поворота телефон → мир
+            lfn.setUp(2 * (q[1] * q[3] - q[0] * q[2]), 2 * (q[2] * q[3] + q[0] * q[1]), 1 - 2 * (q[1] * q[1] + q[2] * q[2]));
+            meshVer = 0;
+            volShown = null;
+            lf = lfn;
+            liveNote = "";
+            ui.post(() -> {
+                liveMesh.clear();
+                liveMesh.setCamera(yfx, yuvSize.getWidth(), yuvSize.getHeight(), sensorOrient);
+                liveMesh.setSource(lfn::pose);
+                liveMesh.setFollow(true);
+                liveMesh.setVisibility(android.view.View.VISIBLE);
+                bPhotos.setEnabled(false);
+            });
+        } else {
+            live.start(scanName, fx, cx, cy);
+            liveNote = "живое облако: появится после 3 снимков";
+            ui.post(() -> {
+                live3d.setCloud(null);
+                live3d.setVisibility(android.view.View.INVISIBLE);
+            });
+        }
         try {
             CaptureRequest.Builder b = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
             b.addTarget(prevSurface);
+            if (lf != null) b.addTarget(yuv.getSurface()); // видео для своей живой модели
             locked(b);
             ss.setRepeatingRequest(b.build(), prevCb, camH);
         } catch (Throwable t) {
             camError = "закрепление настроек: " + t;
+            LiveFusion bad = lf;
+            lf = null;
+            if (bad != null) bad.release();
             return;
         }
-        scanName = "scan_" + MainActivity.stamp();
-        scanPath = "Download/Scan3D/" + scanName;
-        live.start(scanName, fx, cx, cy);
-        liveNote = "живое облако: появится после 3 снимков";
-        ui.post(() -> {
-            live3d.setCloud(null);
-            live3d.setVisibility(android.view.View.INVISIBLE);
-        });
         shots = 0;
         blurred = 0;
         synchronized (framesCsv) {
@@ -557,6 +676,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         ui.post(() -> {
             bStart.setText("Стоп");
             bTorch.setEnabled(false);
+            bPhotos.setEnabled(false);
         });
     }
 
@@ -566,10 +686,17 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         ui.post(() -> {
             bStart.setText("Старт");
             bTorch.setEnabled(true);
+            bPhotos.setEnabled(LiveFusion.available);
         });
         // даём долететь снимку, который мог быть в пути, затем пишем описание съёмки
         final String path = scanPath, name = scanName;
-        writer.execute(() -> writeMeta(path, name, 1500));
+        final LiveFusion f = lf;
+        lf = null; // кадры больше не идут в модель
+        if (f != null) liveNote = "достраиваю модель и сохраняю…";
+        writer.execute(() -> {
+            if (f != null) finishLive(f, path, name);
+            writeMeta(path, name, f != null ? 0 : 1500);
+        });
         startAutoPreview();
     }
 
@@ -715,7 +842,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         inFlight = false;
         final byte[] img = c.img;
         writer.execute(() -> save(path, file, "image/jpeg", img));
-        if (c.blur <= BLUR_MAX_PX) live.addImage(file, img); // живое облако — только по резким
+        if (c.blur <= BLUR_MAX_PX && !LiveFusion.available) live.addImage(file, img); // запасное облако — только по резким
         final boolean bad = c.blur > BLUR_MAX_PX;
         final double blur = c.blur;
         ui.post(() -> {
@@ -804,6 +931,8 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         }
         rateNowDps = Math.toDegrees(w);
         if (!scanning) return;
+        LiveFusion lfn = lf;
+        if (lfn != null) lfn.gyro(t, wx, wy, wz);
         synchronized (gyroCsv) {
             gyroCsv.append(t).append(',').append(wx).append(',').append(wy).append(',').append(wz).append('\n');
         }
@@ -815,7 +944,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         }
         angleSinceLast = ang;
         if (inFlight && System.nanoTime() - inFlightSince > 6_000_000_000L) inFlight = false; // серия потерялась
-        if (inFlight || ang < STEP_DEG) {
+        if (!photosOn || inFlight || ang < STEP_DEG) {
             waitingStill = false;
             return;
         }
@@ -877,12 +1006,34 @@ public class CaptureActivity extends Activity implements SensorEventListener {
                     }
                     if (f != null) s.append("До предмета по фокусу: ").append(distCm(f)).append('\n');
                 }
-                s.append("\nКАК СНИМАТЬ\n"
-                        + "1. Матовый предмет с рисунком, лучше на ковре.\n"
-                        + "2. Предмет в центре, резко — «Старт».\n"
-                        + "3. Шаг вокруг — замри — телефон дрогнул — следующий шаг.\n"
-                        + "4. Два круга (сверху и сбоку), 30–40 снимков — «Стоп».\n"
-                        + "5. «Расчёт» → верхняя съёмка.\n");
+                if (LiveFusion.available) {
+                    s.append("\nКАК СНИМАТЬ (модель строится сразу)\n"
+                            + "1. Матовый предмет с рисунком, в центре кадра, резко.\n"
+                            + "2. «Старт» — и плавно сдвиньтесь вбок на ладонь, пока не загорятся зелёные точки.\n"
+                            + "3. Медленно обходите предмет по кругу, не останавливаясь. Модель растёт в окне справа.\n"
+                            + "4. Касание окна — облёт модели пальцем. «Стоп» — модель сохраняется.\n"
+                            + (photosOn ? "5. «Фото: да» — вдобавок снимки для точного расчёта (нужно замирать).\n"
+                            : "5. «Фото: нет» — только живая модель; нажмите, чтобы добавить снимки.\n"));
+                    if (!liveSaved.isEmpty()) s.append('\n').append(liveSaved).append('\n');
+                } else {
+                    s.append("\nКАК СНИМАТЬ\n"
+                            + "1. Матовый предмет с рисунком, лучше на ковре.\n"
+                            + "2. Предмет в центре, резко — «Старт».\n"
+                            + "3. Шаг вокруг — замри — телефон дрогнул — следующий шаг.\n"
+                            + "4. Два круга (сверху и сбоку), 30–40 снимков — «Стоп».\n"
+                            + "5. «Расчёт» → верхняя съёмка.\n");
+                    if (LiveFusion.loadError != null) s.append("\n(своя живая модель не загрузилась: ").append(LiveFusion.loadError).append(")\n");
+                }
+            } else if (lf != null) {
+                liveStatus(s);
+                if (photosOn) {
+                    s.append(String.format(Locale.US, "\nснимков %d (смазанных %d)", shots, blurred));
+                    if (inFlight) s.append(" — снимаю…");
+                    else if (waitingStill) s.append(" — ✋ замрите для снимка");
+                    s.append('\n');
+                }
+                s.append(String.format(Locale.US, "выдержка 1/%.0f с, ISO %d, фокус %s%s\n",
+                        1e9 / lockedExp, lockedIso, distCm(lockedFocus), dark ? "  — МАЛО СВЕТА" : ""));
             } else {
                 s.append(String.format(Locale.US, "СНЯТО: %d из 30–40   (смазанных %d)\n", shots, blurred));
                 double a = angleSinceLast;
@@ -896,9 +1047,184 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             if (!lastShotNote.isEmpty()) s.append('\n').append(lastShotNote).append('\n');
             if (!liveNote.isEmpty()) s.append('\n').append(liveNote).append('\n');
             status.setText(s);
+            LiveFusion f = lf;
+            overlay.set(f != null ? f.tracks() : null, sensorOrient, yuvSize == null ? 640 : yuvSize.getWidth(),
+                    yuvSize == null ? 480 : yuvSize.getHeight());
+            if (f != null && !meshPulling) {
+                meshPulling = true;
+                meshPull.execute(() -> {
+                    try {
+                        pullMesh(f);
+                    } finally {
+                        meshPulling = false;
+                    }
+                });
+            }
             if (resumed) ui.postDelayed(this, 150);
         }
     };
+
+    /** Строки состояния живой модели. */
+    private void liveStatus(StringBuilder s) {
+        LiveFusion f = lf;
+        double[] st = f == null ? null : f.status();
+        if (st == null) return;
+        int state = (int) st[LiveFusion.ST_STATE];
+        switch (state) {
+            case 0:
+                s.append("ЖИВАЯ МОДЕЛЬ: наведите на предмет с рисунком — мало заметных мест\n");
+                break;
+            case 1:
+                s.append(String.format(Locale.US, "ЖИВАЯ МОДЕЛЬ: плавно сдвиньтесь вбок на ладонь (сдвиг %.1f° из 1,6°)\n",
+                        st[LiveFusion.ST_INITPAR]));
+                break;
+            case 2:
+                s.append("ЖИВАЯ МОДЕЛЬ: ✓ слежу — медленно обходите предмет по кругу\n");
+                break;
+            default:
+                s.append("ЖИВАЯ МОДЕЛЬ: ✗ потерял — вернитесь чуть назад и замрите\n");
+        }
+        s.append(String.format(Locale.US, "кадров/с %.0f · точек %d, в модели %d · ключевых %d\n",
+                st[LiveFusion.ST_FPS], (int) st[LiveFusion.ST_TRACKS], (int) st[LiveFusion.ST_MAPTRACKS], (int) st[LiveFusion.ST_KFS]));
+        s.append(String.format(Locale.US, "карт глубины %d (%.0f мс) · сетка %.1f тыс. треугольников\n",
+                (int) st[LiveFusion.ST_DEPTHS], st[LiveFusion.ST_MS_DEPTH], st[LiveFusion.ST_TRIS] / 1000.0));
+        if (st[LiveFusion.ST_VOLSIDE] > 0)
+            s.append(String.format(Locale.US, "куб модели %.0f см · слежение %.0f мс/кадр\n",
+                    st[LiveFusion.ST_VOLSIDE] * 100, st[LiveFusion.ST_MS_TRACK]));
+    }
+
+    /** Свежая сетка и куб — в окно модели (в фоновом потоке). */
+    private void pullMesh(LiveFusion f) {
+        double[] v = f.volume();
+        if (v != null && v[3] > 0) {
+            double[] old = volShown;
+            if (old == null || old[3] != v[3] || old[4] != v[4]) {
+                volShown = v;
+                liveMesh.setVolume(v);
+            }
+        }
+        Object[] out = new Object[2];
+        int ver = f.mesh(meshVer, out);
+        if (ver != meshVer && out[0] != null && out[1] != null) {
+            meshVer = ver;
+            liveMesh.setMesh((float[]) out[0], (int[]) out[1]);
+        }
+    }
+
+    /** Достроить модель, переложить её файлы в Загрузки рядом со снимками. Выполняется в потоке записи. */
+    private void finishLive(LiveFusion f, String path, String name) {
+        String sum;
+        try {
+            sum = f.finish();
+            pullMesh(f);
+        } catch (Throwable t) {
+            sum = "ошибка: " + t;
+        }
+        ui.post(() -> {
+            liveMesh.setSource(null);
+            liveMesh.setFollow(false); // после остановки — облёт готовой модели
+        });
+        File dir = new File(f.dir);
+        String[] main = {"live_model.ply", "live_points.ply", "trajectory.csv", "live_log.txt"};
+        boolean model = false;
+        for (String n : main) {
+            File fl = new File(dir, n);
+            if (!fl.exists()) continue;
+            byte[] data = readAll(fl);
+            if (data == null) continue;
+            save(path, n, n.endsWith(".txt") ? "text/plain" : "application/octet-stream", data);
+            if (n.equals("live_model.ply")) model = true;
+        }
+        File[] kf = new File(dir, "kf").listFiles();
+        if (kf != null) {
+            java.util.Arrays.sort(kf);
+            for (File fl : kf) {
+                byte[] data = readAll(fl);
+                if (data != null) save(path + "/live_kf", fl.getName(), "application/octet-stream", data);
+            }
+        }
+        f.release();
+        deleteRec(dir);
+        final String msg = (model ? "Модель сохранена: Загрузки/Scan3D/" + name + "/live_model.ply"
+                : "Модель не получилась — см. live_log.txt в Загрузки/Scan3D/" + name) + "\n" + sum;
+        liveSaved = msg;
+        liveNote = "";
+    }
+
+    private static byte[] readAll(File f) {
+        try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+            byte[] b = new byte[(int) f.length()];
+            int off = 0;
+            while (off < b.length) {
+                int n = in.read(b, off, b.length - off);
+                if (n < 0) break;
+                off += n;
+            }
+            return b;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static void deleteRec(File f) {
+        File[] l = f.listFiles();
+        if (l != null) for (File c : l) deleteRec(c);
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
+    }
+
+    /** Видео для слежения: 640×480, иначе ближайшее 4:3 не шире 800. */
+    private static Size pickYuv(Size[] sizes) {
+        Size best = null;
+        for (Size s : sizes) {
+            if (s.getWidth() == 640 && s.getHeight() == 480) return s;
+            if ((long) s.getWidth() * 3 != (long) s.getHeight() * 4 || s.getWidth() > 800 || s.getWidth() < 320) continue;
+            if (best == null || Math.abs(s.getWidth() - 640) < Math.abs(best.getWidth() - 640)) best = s;
+        }
+        return best != null ? best : new Size(640, 480);
+    }
+
+    /** Точки слежения поверх изображения камеры: зелёные — уже в модели, жёлтые — кандидаты. */
+    static final class TrackOverlay extends View {
+        private final View ref;
+        private final Paint pm = new Paint(Paint.ANTI_ALIAS_FLAG), pc = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private volatile float[] pts;
+        private int orient = 90, iw = 640, ih = 480;
+        private final float r;
+
+        TrackOverlay(Context c, View ref) {
+            super(c);
+            this.ref = ref;
+            pm.setColor(0xFF33FF66);
+            pc.setColor(0xCCFFD23C);
+            r = 2.5f * c.getResources().getDisplayMetrics().density;
+        }
+
+        void set(float[] p, int orientation, int w, int h) {
+            pts = p;
+            orient = orientation;
+            iw = w;
+            ih = h;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas cv) {
+            float[] p = pts;
+            if (p == null) return;
+            float pw = ref.getWidth(), ph = ref.getHeight();
+            for (int i = 0; i + 2 < p.length; i += 3) {
+                float u = p[i], v = p[i + 1], x, y;
+                switch (orient) {
+                    case 90: x = (ih - 1 - v) / ih * pw; y = u / iw * ph; break;
+                    case 270: x = v / ih * pw; y = (iw - 1 - u) / iw * ph; break;
+                    case 180: x = (iw - 1 - u) / iw * pw; y = (ih - 1 - v) / ih * ph; break;
+                    default: x = u / iw * pw; y = v / ih * ph;
+                }
+                cv.drawCircle(x, y, r, p[i + 2] > 0.5f ? pm : pc);
+            }
+        }
+    }
 
     private static String distCm(float dptr) {
         return dptr <= 0.01f ? "бесконечность" : String.format(Locale.US, "%.0f см", 100f / dptr);

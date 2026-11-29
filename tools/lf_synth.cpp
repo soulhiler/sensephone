@@ -1,0 +1,267 @@
+// Проверка живой модели на компьютере: рисуем сцену (шар и кубик на полу с рисунком), камера обходит её,
+// гироскоп считается из того же движения. Сравниваем найденную траекторию и сетку с правдой.
+// Сборка: g++ -O2 -std=c++17 -pthread -Iapp/src/main/cpp tools/lf_synth.cpp app/src/main/cpp/lf_*.cpp -o /tmp/lf_synth
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+#include "lf_engine.h"
+
+using namespace lf;
+
+static double hash3(int x, int y, int z) {
+    uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u + (uint32_t)z * 2147483647u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return ((h ^ (h >> 16)) & 0xFFFFFF) / double(0xFFFFFF);
+}
+static double vnoise(const V3& p) {
+    int x = (int)std::floor(p.x), y = (int)std::floor(p.y), z = (int)std::floor(p.z);
+    double fx = p.x - x, fy = p.y - y, fz = p.z - z;
+    auto s = [](double t) { return t * t * (3 - 2 * t); };
+    double ux = s(fx), uy = s(fy), uz = s(fz);
+    double r = 0;
+    for (int c = 0; c < 8; c++) {
+        int dx = c & 1, dy = (c >> 1) & 1, dz = (c >> 2) & 1;
+        double w = (dx ? ux : 1 - ux) * (dy ? uy : 1 - uy) * (dz ? uz : 1 - uz);
+        r += w * hash3(x + dx, y + dy, z + dz);
+    }
+    return r;
+}
+static V3 texture(const V3& p, int obj) {
+    double n = 0.5 * vnoise(p * 60) + 0.3 * vnoise(p * 180 + V3(7, 3, 1)) + 0.2 * vnoise(p * 500 + V3(1, 9, 4));
+    V3 base = obj == 0 ? V3(0.9, 0.5, 0.3) : obj == 1 ? V3(0.3, 0.6, 0.9) : V3(0.6, 0.65, 0.5);
+    double k = 0.25 + 0.95 * n;
+    return base * k;
+}
+
+struct Scene {
+    V3 S{0, 0, 0};
+    double r = 0.07;
+    V3 Bc{0.12, -0.03, 0.03};
+    double bh = 0.04;
+    double ground = -0.07;
+    // ближайшее пересечение луча; возвращает расстояние вдоль луча и цвет
+    bool hit(const V3& o, const V3& d, double& t, V3& col) const {
+        t = 1e9;
+        int obj = -1;
+        V3 n;
+        {   // шар
+            V3 oc = o - S;
+            double b = dot(oc, d), c = dot(oc, oc) - r * r, disc = b * b - c;
+            if (disc > 0) {
+                double tt = -b - std::sqrt(disc);
+                if (tt > 1e-4 && tt < t) { t = tt; obj = 0; n = normalized(o + d * tt - S); }
+            }
+        }
+        {   // кубик
+            double tmin = -1e9, tmax = 1e9;
+            int ax = -1;
+            for (int a = 0; a < 3; a++) {
+                double oa = o[a], da = d[a], lo = Bc[a] - bh, hi = Bc[a] + bh;
+                if (std::fabs(da) < 1e-12) { if (oa < lo || oa > hi) { tmin = 1e9; break; } continue; }
+                double t1 = (lo - oa) / da, t2 = (hi - oa) / da;
+                if (t1 > t2) std::swap(t1, t2);
+                if (t1 > tmin) { tmin = t1; ax = a; }
+                tmax = std::min(tmax, t2);
+            }
+            if (tmin < tmax && tmin > 1e-4 && tmin < t) {
+                t = tmin; obj = 1;
+                double v[3] = {0, 0, 0};
+                v[ax] = d[ax] > 0 ? -1 : 1;
+                n = V3(v[0], v[1], v[2]);
+            }
+        }
+        if (d.y < -1e-9) { // пол
+            double tt = (ground - o.y) / d.y;
+            if (tt > 1e-4 && tt < t) { t = tt; obj = 2; n = V3(0, 1, 0); }
+        }
+        if (obj < 0) { // далёкий фон с рисунком
+            col = texture(d * 3.0, 2) * 0.6;
+            t = 1e9;
+            return false;
+        }
+        V3 p = o + d * t;
+        V3 L = normalized(V3(0.3, 1, 0.4));
+        double sh = 0.45 + 0.55 * std::max(0.0, dot(n, L));
+        col = texture(p, obj) * sh;
+        return true;
+    }
+};
+
+struct Traj {
+    V3 L{0.03, -0.02, 0.01};
+    double R = 0.33, H = 0.13, w0 = 25.0 * M_PI / 180;
+    Traj() { if (const char* e = std::getenv("LF_SPEED")) w0 = atof(e) * M_PI / 180; }
+    void at(double t, V3& C, M3& Rwc) const {
+        double a = w0 * t + 0.6 * std::sin(0.7 * t) * 0.05;
+        double hh = H + 0.01 * std::sin(1.3 * t);
+        C = L + V3(R * std::sin(a), hh, -R * std::cos(a));
+        V3 z = normalized(L - C);
+        // дрожь руки
+        V3 jit(0.004 * std::sin(11 * t), 0.004 * std::sin(7.3 * t + 1), 0.003 * std::sin(5.1 * t + 2));
+        z = normalized(z + jit);
+        V3 down(0, -1, 0);
+        V3 x = normalized(down - z * dot(down, z));
+        double roll = 0.03 * std::sin(1.7 * t);
+        V3 y = cross(z, x);
+        x = normalized(x * std::cos(roll) + y * std::sin(roll));
+        y = cross(z, x);
+        Rwc = M3::rows(x.x, y.x, z.x, x.y, y.y, z.y, x.z, y.z, z.z);
+    }
+};
+
+int main(int argc, char** argv) {
+    double T = argc > 1 ? atof(argv[1]) : 8.0;
+    double focusErr = argc > 2 ? atof(argv[2]) : 0.0;
+    const int W = 640, Hh = 480;
+    const double fx = 464.6, cx = 319.5, cy = 239.5;
+    Scene sc;
+    Traj tj;
+    const M3 Pcd = M3::rows(0, -1, 0, -1, 0, 0, 0, 0, -1); // матрица 90°
+    V3 C0;
+    M3 R0;
+    tj.at(0, C0, R0);
+    double tf;
+    V3 colc;
+    sc.hit(C0, R0 * V3(0, 0, 1), tf, colc);
+    Config cfg;
+    cfg.w = W; cfg.h = Hh; cfg.fx = fx; cfg.fy = fx; cfg.cx = cx; cfg.cy = cy;
+    cfg.focusM = tf * (1 + focusErr);
+    cfg.sensorOrientation = 90;
+    cfg.workDir = "/tmp/lf_test";
+    cfg.sync = !(argc > 3 && std::string(argv[3]) == "async");
+    cfg.threads = 4;
+    std::system("rm -rf /tmp/lf_test");
+    Engine eng(cfg);
+    M3 Rcw0 = R0.t();
+    V3 up_d = Pcd.t() * (Rcw0 * V3(0, 1, 0));
+    eng.setUp(up_d.x, up_d.y, up_d.z);
+    std::printf("фокус (правда) %.3f м, задано %.3f м\n", tf, cfg.focusM);
+
+    std::vector<uint8_t> Y(W * Hh), U(W * Hh / 4), Vv(W * Hh / 4);
+    Rng noise(7);
+    int nf = (int)(T * 30);
+    int gyroIdx = 0;
+    std::vector<std::pair<double, V3>> gtC;
+    double msSum = 0;
+    for (int k = 0; k < nf; k++) {
+        double t = k / 30.0;
+        // гироскоп до этого кадра (+20 мс вперёд, как на телефоне)
+        while (gyroIdx / 400.0 <= t + 0.02) {
+            double tg = gyroIdx / 400.0, h = 0.0005;
+            V3 Ca, Cb;
+            M3 Ra, Rb;
+            tj.at(tg - h, Ca, Ra);
+            tj.at(tg + h, Cb, Rb);
+            V3 wc = logSO3(Ra.t() * Rb) / (2 * h);
+            V3 wd = Pcd.t() * wc;
+            wd = wd + V3(noise.uni() - 0.5, noise.uni() - 0.5, noise.uni() - 0.5) * 0.006;
+            eng.gyro((int64_t)(tg * 1e9), (float)wd.x, (float)wd.y, (float)wd.z);
+            gyroIdx++;
+        }
+        V3 C;
+        M3 Rwc;
+        tj.at(t, C, Rwc);
+        gtC.emplace_back(t, C);
+        for (int y = 0; y < Hh; y++)
+            for (int x = 0; x < W; x++) {
+                V3 acc;
+                for (int s = 0; s < 4; s++) {
+                    double sx = x + (s & 1 ? 0.25 : -0.25), sy = y + (s & 2 ? 0.25 : -0.25);
+                    V3 d = normalized(Rwc * V3((sx - cx) / fx, (sy - cy) / fx, 1));
+                    double tt;
+                    V3 col;
+                    sc.hit(C, d, tt, col);
+                    acc += col;
+                }
+                acc = acc * 0.25;
+                double yy = 255 * (0.299 * acc.x + 0.587 * acc.y + 0.114 * acc.z) + (noise.uni() - 0.5) * 3;
+                Y[y * W + x] = (uint8_t)std::max(0.0, std::min(255.0, yy));
+                if ((x & 1) == 0 && (y & 1) == 0) {
+                    double r = 255 * acc.x, g = 255 * acc.y, b = 255 * acc.z, l = 0.299 * r + 0.587 * g + 0.114 * b;
+                    U[(y / 2) * (W / 2) + x / 2] = (uint8_t)std::max(0.0, std::min(255.0, 128 + (b - l) / 1.772));
+                    Vv[(y / 2) * (W / 2) + x / 2] = (uint8_t)std::max(0.0, std::min(255.0, 128 + (r - l) / 1.402));
+                }
+            }
+        auto a = std::chrono::steady_clock::now();
+        eng.frame((int64_t)(t * 1e9), Y.data(), W, U.data(), Vv.data(), W / 2, 1);
+        msSum += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
+        if (k % 30 == 0) {
+            Status s = eng.status();
+            std::printf("t=%.1f с: состояние %d, точек %d (карты %d), ключевых %d, глубин %d, вершин %d\n", t, s.state, s.tracks,
+                        s.mapTracks, s.kfs, s.depthMaps, s.verts);
+        }
+    }
+    std::string sum = eng.finish();
+    std::printf("ИТОГ: %s\nсреднее время на кадр (вместе с глубиной, 1 поток вызова): %.1f мс\n", sum.c_str(), msSum / nf);
+
+    // траектория: сравнить центры камер в системе первой камеры
+    FILE* fp = std::fopen("/tmp/lf_test/trajectory.csv", "r");
+    char line[1024];
+    std::fgets(line, sizeof line, fp);
+    double se = 0, scaleNum = 0, scaleDen = 0;
+    int n = 0;
+    std::vector<std::pair<V3, V3>> pairs;
+    while (std::fgets(line, sizeof line, fp)) {
+        long long tn;
+        double c[3];
+        if (std::sscanf(line, "%lld,%lf,%lf,%lf", &tn, &c[0], &c[1], &c[2]) != 4) continue;
+        double t = tn * 1e-9;
+        V3 Cg;
+        M3 Rg;
+        tj.at(t, Cg, Rg);
+        V3 g = Rcw0 * (Cg - C0);
+        V3 e(c[0], c[1], c[2]);
+        pairs.emplace_back(e, g);
+        scaleNum += dot(e, g);
+        scaleDen += dot(e, e);
+    }
+    std::fclose(fp);
+    double sbest = scaleDen > 0 ? scaleNum / scaleDen : 1;
+    double se2 = 0;
+    for (auto& p : pairs) {
+        se += dot(p.first - p.second, p.first - p.second);
+        V3 d = p.first * sbest - p.second;
+        se2 += dot(d, d);
+        n++;
+    }
+    std::printf("траектория: положений %d, ошибка %.1f мм (после подгонки масштаба ×%.3f — %.1f мм)\n", n,
+                n ? 1000 * std::sqrt(se / n) : -1.0, sbest, n ? 1000 * std::sqrt(se2 / n) : -1.0);
+
+    // сетка: расстояние вершин до поверхности шара и пола
+    FILE* mp = std::fopen("/tmp/lf_test/live_model.ply", "rb");
+    if (!mp) { std::printf("сетки нет\n"); return 1; }
+    int nv = 0, nfc = 0;
+    while (std::fgets(line, sizeof line, mp)) {
+        std::sscanf(line, "element vertex %d", &nv);
+        std::sscanf(line, "element face %d", &nfc);
+        if (std::string(line).find("end_header") == 0) break;
+    }
+    V3 Sc0 = Rcw0 * (sc.S - C0);
+    V3 nG = Rcw0 * V3(0, 1, 0);
+    double dG = dot(nG, Rcw0 * (V3(0, sc.ground, 0) - C0));
+    std::vector<V3> verts;
+    for (int i = 0; i < nv; i++) {
+        float v[6];
+        uint8_t c[3];
+        if (std::fread(v, 4, 6, mp) != 6 || std::fread(c, 1, 3, mp) != 3) break;
+        verts.emplace_back(v[0], v[1], v[2]);
+    }
+    std::fclose(mp);
+    auto pct = [](std::vector<double> v, double q) { if (v.empty()) return -1.0; std::sort(v.begin(), v.end()); return v[(size_t)(q * (v.size() - 1))]; };
+    std::printf("сетка: вершин %d, треугольников %d\n", nv, nfc);
+    for (int pass = 0; pass < 2; pass++) {
+        double s = pass == 0 ? 1.0 : sbest; // второй проход: масштаб подогнан по траектории — остаётся ошибка формы
+        std::vector<double> es, eg;
+        for (const V3& v : verts) {
+            V3 p = v * s;
+            double ds = norm(p - Sc0);
+            if (ds < sc.r * 1.4) es.push_back(std::fabs(ds - sc.r));
+            else if (std::fabs(dot(nG, p) - dG) < 0.03 && norm(p - Sc0) > 0.1) eg.push_back(std::fabs(dot(nG, p) - dG));
+        }
+        std::printf(" %s\n  шар: вершин %d, отклонение медиана %.1f мм, 90%% %.1f мм\n", pass == 0 ? "как есть:" : "после подгонки масштаба:",
+                    (int)es.size(), 1000 * pct(es, 0.5), 1000 * pct(es, 0.9));
+        std::printf("  пол: вершин %d, отклонение медиана %.1f мм, 90%% %.1f мм\n", (int)eg.size(), 1000 * pct(eg, 0.5), 1000 * pct(eg, 0.9));
+    }
+    return 0;
+}

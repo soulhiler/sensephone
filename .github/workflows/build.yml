@@ -60,6 +60,15 @@ jobs:
             echo "Релиза native-openmvs пока нет."
           fi
 
+      - name: NDK and CMake versions
+        run: |
+          NDKDIR="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          NDKV=$(grep -oP 'Pkg.Revision\s*=\s*\K[0-9.]+' "$NDKDIR/source.properties")
+          CMV=$(ls "$ANDROID_HOME/cmake" | sort -V | tail -1)
+          echo "SCAN3D_NDK=$NDKV" >> "$GITHUB_ENV"
+          echo "SCAN3D_CMAKE=$CMV" >> "$GITHUB_ENV"
+          echo "NDK $NDKV ($NDKDIR), CMake $CMV"
+
       - name: Build debug APK
         run: SCAN3D_KEYSTORE="$HOME/scan3d-debug.keystore" gradle assembleDebug --no-daemon --stacktrace
 

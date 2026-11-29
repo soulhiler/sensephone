@@ -1,0 +1,169 @@
+// Живая модель: слежение по видео + гироскоп, ключевые кадры, глубина, объём, сетка.
+// Два потока: слежение (каждый кадр) и построение (каждый ключевой кадр).
+#pragma once
+#include <atomic>
+#include <condition_variable>
+#include <cstdio>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "lf_dense.h"
+#include "lf_geom.h"
+#include "lf_image.h"
+
+namespace lf {
+
+struct Config {
+    int w = 640, h = 480;
+    double fx = 464, fy = 464, cx = 319.5, cy = 239.5;
+    double focusM = 0;        // расстояние до предмета по фокусу, м (0 — неизвестно)
+    int sensorOrientation = 90;
+    std::string workDir;      // куда писать журнал, ключевые кадры и модель
+    bool sync = false;        // всё в вызывающем потоке (для проверки на компьютере)
+    int volN = 128;           // ячеек объёма по стороне
+    int threads = 4;
+    bool saveKF = true;
+};
+
+struct Status {
+    int state = 0;            // 0 ждёт, 1 начало (нужно сдвинуться), 2 слежение, 3 потерял
+    double fps = 0;
+    int tracks = 0, mapTracks = 0, mapPoints = 0, kfs = 0, depthMaps = 0, verts = 0, tris = 0;
+    double msTrack = 0, msDepth = 0, msFuse = 0, msMesh = 0;
+    int meshVersion = 0;
+    double focusM = 0, volSide = 0;
+    int axis = -1, dropped = 0, frames = 0, lostFrames = 0;
+    double initParallax = 0;
+};
+
+class Engine {
+public:
+    explicit Engine(const Config& c);
+    ~Engine();
+    void gyro(int64_t t, float x, float y, float z);
+    void setUp(double ux, double uy, double uz);   // «вверх» в осях телефона
+    // кадр YUV 420: U и V с шагом строки uvs и шагом точки uvps (1 или 2)
+    bool frame(int64_t t, const uint8_t* Y, int ys, const uint8_t* U, const uint8_t* V, int uvs, int uvps);
+    Status status();
+    bool pose(double R[9], double t[3]);            // мир → камера сейчас
+    void trackPoints(std::vector<float>& out);       // u v тип (1 — точка карты, 0 — кандидат)
+    int meshCopy(int known, std::vector<float>& v, std::vector<uint32_t>& f);
+    void volume(double out[4]);                      // центр и сторона
+    void upWorld(double out[3]);
+    void mapPointsCopy(std::vector<float>& xyzrgb);
+    std::string finish();                            // дождаться построения, сохранить файлы, вернуть итог
+
+private:
+    struct FrameData {
+        int64_t t = 0;
+        ImgF gray;
+        std::vector<uint8_t> rgbHalf;
+    };
+    struct Track {
+        P2 p;
+        int mp = -1;
+        int kfA = -1;
+        P2 pa;
+    };
+    struct MapPt {
+        V3 X;
+        RayAcc acc;
+        float rgb[3] = {0.5f, 0.5f, 0.5f};
+        bool ok = true;
+    };
+    struct KeyFrame {
+        int id = 0;
+        int64_t t = 0;
+        Pose P;
+        double medDepth = 0;
+        std::shared_ptr<DepthView> dv;
+        std::shared_ptr<std::vector<uint8_t>> rgb;
+        std::shared_ptr<Pyr> pyr;                    // полная пирамида — только у последних, для возврата после потери
+        std::vector<std::pair<int, P2>> mpObs;
+    };
+    struct Job {
+        int kf = 0;
+        std::shared_ptr<DepthView> ref;
+        std::shared_ptr<std::vector<uint8_t>> rgb;
+        std::vector<std::shared_ptr<DepthView>> src;
+        double medDepth = 0;
+        int64_t t = 0;
+    };
+
+    Config cfg_;
+    Cam K_, Kh_;
+    M3 Pcd_[4];
+    int axis_ = 0;
+
+    // гироскоп
+    std::mutex gm_;
+    std::deque<std::pair<int64_t, V3>> g_;
+    M3 gyroBetween(int64_t t0, int64_t t1, bool* gap);
+
+    // поток слежения
+    std::thread trk_, map_;
+    std::mutex fm_;
+    std::condition_variable fcv_;
+    std::unique_ptr<FrameData> pending_;
+    bool stop_ = false, busy_ = false;
+    void trackLoop();
+    void process(FrameData& f);
+
+    // состояние слежения (только поток слежения)
+    int state_ = 0;
+    Pyr prev_;
+    int64_t prevT_ = 0, kf0T_ = 0;
+    std::vector<Track> tracks_;
+    std::vector<MapPt> mps_;
+    std::vector<KeyFrame> kfs_;
+    Pose cur_;
+    V3 vel_;
+    M3 Rdev0_;              // поворот телефона от первого ключевого кадра (для начала)
+    int framesSinceKF_ = 0, mapAtKF_ = 0, initTries_ = 0;
+    V3 volC_;
+    double volSide_ = 0;
+    V3 upDev_ = V3(0, 1, 0), upW_ = V3(0, 0, 0);
+    Rng rng_;
+    std::vector<std::pair<int64_t, Pose>> traj_;
+    void startKF0(FrameData& f, const Pyr& pyr);
+    bool tryInit(FrameData& f, const Pyr& pyr);
+    void trackPose(FrameData& f, const Pyr& pyr, const M3& Rc, double dt);
+    void relocalize(FrameData& f, const Pyr& pyr);
+    void makeKeyframe(FrameData& f, const Pyr& pyr);
+    double medianDepthNow();
+
+    // поток построения
+    std::mutex jm_;
+    std::condition_variable jcv_;
+    std::deque<Job> jobs_;
+    bool mapStop_ = false;
+    void mapLoop();
+    void runJob(Job& j);
+    Volume vol_;
+    bool volInit_ = false;
+    double lastMeshMs_ = 0;
+    int sinceMesh_ = 0;
+    void publishMesh(int minW);
+
+    // общее для показа
+    std::mutex sm_;
+    Status st_;
+    Pose shownPose_;
+    bool poseOk_ = false;
+    std::vector<float> shownTracks_;
+    std::mutex mm_;
+    Mesh mesh_;
+    int meshVer_ = 0;
+    std::vector<double> fpsT_;
+
+    FILE* log_ = nullptr;
+    void logf(const char* fmt, ...);
+    std::atomic<int> depthMaps_{0}, dropped_{0}, frames_{0};
+    std::atomic<bool> finished_{false};
+};
+
+} // namespace lf

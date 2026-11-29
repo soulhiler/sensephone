@@ -10,8 +10,25 @@ android {
         applicationId = "ra.scan3d.probe"
         minSdk = 29
         targetSdk = 35
-        versionCode = 10
-        versionName = "0.10"
+        versionCode = 11
+        versionName = "0.11"
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+        externalNativeBuild {
+            cmake {
+                arguments += listOf("-DANDROID_STL=c++_static")
+            }
+        }
+    }
+
+    // своя живая модель (C++). Версии NDK и CMake берутся те, что стоят на сборочной машине.
+    System.getenv("SCAN3D_NDK")?.let { ndkVersion = it }
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            System.getenv("SCAN3D_CMAKE")?.let { version = it }
+        }
     }
 
     compileOptions {
