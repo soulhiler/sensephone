@@ -294,6 +294,16 @@ public class ProcessActivity extends Activity {
         }
         saveBytes(outRel, "log.txt", logText.getBytes(StandardCharsets.UTF_8));
         log("Сохранено: Загрузки/Scan3D/" + scan + "/sfm/ — облако точек cloud_and_poses.ply, журнал log.txt");
+        final File ply = new File(r, "cloud_and_poses.ply");
+        if (ply.exists()) {
+            ui.post(() -> {
+                Button bv = new Button(this);
+                bv.setText("Показать облако точек");
+                bv.setOnClickListener(v -> startActivity(new android.content.Intent(this, PointCloudActivity.class)
+                        .putExtra(PointCloudActivity.EXTRA_PLY, ply.getPath())));
+                list.addView(bv, 0);
+            });
+        }
     }
 
     private String summarize(File r, int images, long t0) {
