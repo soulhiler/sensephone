@@ -148,7 +148,10 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         status.setTypeface(Typeface.MONOSPACE);
         status.setTextSize(12);
         status.setPadding(0, dp(4), 0, dp(4));
-        root.addView(status, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        // текст в прокрутке: если не влезает, его можно пролистать, а не прячется под кнопками
+        android.widget.ScrollView statusScroll = new android.widget.ScrollView(this);
+        statusScroll.addView(status);
+        root.addView(statusScroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         LinearLayout row = new LinearLayout(this);
         bStart = new Button(this);
@@ -836,11 +839,11 @@ public class CaptureActivity extends Activity implements SensorEventListener {
                     if (f != null) s.append("До предмета по фокусу: ").append(distCm(f)).append('\n');
                 }
                 s.append("\nКАК СНИМАТЬ\n"
-                        + "1. Предмет — матовый, с рисунком, на ковре или газете (гладкий стол не годится: глазу не за что зацепиться).\n"
-                        + "2. Предмет в центре, на полкадра. Дождитесь резкости — «Старт».\n"
-                        + "3. Идите вокруг предмета маленькими шагами. После каждого шага замрите на секунду — телефон дрогнет, снимок сделан.\n"
-                        + "4. Два круга: сверху и сбоку. Нужно 30–40 снимков. Потом «Стоп».\n"
-                        + "5. «Расчёт» → верхняя (последняя) съёмка.\n");
+                        + "1. Матовый предмет с рисунком, лучше на ковре.\n"
+                        + "2. Предмет в центре, резко — «Старт».\n"
+                        + "3. Шаг вокруг — замри — телефон дрогнул — следующий шаг.\n"
+                        + "4. Два круга (сверху и сбоку), 30–40 снимков — «Стоп».\n"
+                        + "5. «Расчёт» → верхняя съёмка.\n");
             } else {
                 s.append(String.format(Locale.US, "СНЯТО: %d из 30–40   (смазанных %d)\n", shots, blurred));
                 double a = angleSinceLast;
@@ -888,8 +891,8 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         protected void onMeasure(int ws, int hs) {
             int w = MeasureSpec.getSize(ws), h = MeasureSpec.getSize(hs);
             int hh = w * rh / rw;
-            if (h > 0 && hh > h * 7 / 10) { // не больше 70% высоты экрана — место для подсказок и кнопок
-                hh = h * 7 / 10;
+            if (h > 0 && hh > h * 55 / 100) { // не больше 55% свободной высоты — место для подсказок и кнопок
+                hh = h * 55 / 100;
                 setMeasuredDimension(hh * rw / rh, hh);
             } else {
                 setMeasuredDimension(w, hh);
