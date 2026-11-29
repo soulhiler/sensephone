@@ -53,6 +53,12 @@ jobs:
           else
             echo "Релиза native-openmvg пока нет — приложение соберётся без расчёта."
           fi
+          if gh release download native-openmvs -p openmvs-android-arm64.tar.gz -D /tmp/omvs 2>/dev/null; then
+            tar -xzf /tmp/omvs/openmvs-android-arm64.tar.gz -C app/src/main/jniLibs/arm64-v8a
+            echo "OpenMVS добавлен"; ls -l app/src/main/jniLibs/arm64-v8a | grep omvs
+          else
+            echo "Релиза native-openmvs пока нет."
+          fi
 
       - name: Build debug APK
         run: SCAN3D_KEYSTORE="$HOME/scan3d-debug.keystore" gradle assembleDebug --no-daemon --stacktrace
