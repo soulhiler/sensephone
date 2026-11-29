@@ -19,6 +19,19 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    // Постоянный ключ подписи из сборки на GitHub: обновления ставятся поверх, без удаления.
+    signingConfigs {
+        getByName("debug") {
+            val ks = System.getenv("SCAN3D_KEYSTORE")
+            if (ks != null && file(ks).exists()) {
+                storeFile = file(ks)
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
+    }
+
     // Программы расчёта лежат как lib*.so и должны распаковываться на диск: запускать их можно
     // только из папки библиотек приложения.
     packaging {

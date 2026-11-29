@@ -27,8 +27,19 @@ jobs:
       - name: Debug keystore from cache
         uses: actions/cache@v4
         with:
-          path: ~/.android/debug.keystore
-          key: scan3d-debug-keystore-v1
+          path: ~/scan3d-debug.keystore
+          key: scan3d-debug-keystore-v2
+
+      - name: Create debug keystore once
+        run: |
+          if [ ! -f ~/scan3d-debug.keystore ]; then
+            keytool -genkeypair -keystore ~/scan3d-debug.keystore -storepass android \
+              -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Scan3D Debug,O=Scan3D,C=TH"
+            echo "Создан новый ключ подписи (один раз)."
+          else
+            echo "Ключ подписи взят из кэша."
+          fi
 
       # Программы расчёта (OpenMVG под arm64) из релиза native-openmvg — внутрь приложения.
       - name: Native processing binaries
@@ -44,7 +55,7 @@ jobs:
           fi
 
       - name: Build debug APK
-        run: gradle assembleDebug --no-daemon --stacktrace
+        run: SCAN3D_KEYSTORE="$HOME/scan3d-debug.keystore" gradle assembleDebug --no-daemon --stacktrace
 
       - name: Signing certificate
         run: |
