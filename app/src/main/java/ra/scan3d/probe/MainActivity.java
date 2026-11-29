@@ -27,6 +27,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.util.Range;
@@ -34,6 +35,7 @@ import android.util.Size;
 import android.view.Surface;
 import android.view.View;
 import android.widget.Button;
+import android.app.AlertDialog;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -73,7 +75,7 @@ import java.util.concurrent.TimeUnit;
  */
 public class MainActivity extends Activity {
 
-    private static final String VERSION = "0.2";
+    private static final String VERSION = "0.3";
     private static final int REQ_CAMERA = 1;
 
     private TextView out;
@@ -114,18 +116,18 @@ public class MainActivity extends Activity {
         buttons.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout buttons2 = new LinearLayout(this);
         buttons2.setOrientation(LinearLayout.HORIZONTAL);
+        Button bReliable = new Button(this);
+        bReliable.setText("Надёжные");
         Button bProbe = new Button(this);
-        bProbe.setText("Проверка");
-        Button bTest2 = new Button(this);
-        bTest2.setText("Тест 2");
-        Button bTorch = new Button(this);
-        bTorch.setText("Вспышка");
+        bProbe.setText("Обзор");
+        Button bPair = new Button(this);
+        bPair.setText("Пара (риск)");
         Button bShare = new Button(this);
         bShare.setText("Поделиться");
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        buttons.addView(bProbe, lp);
-        buttons.addView(bTest2, new LinearLayout.LayoutParams(lp));
-        buttons2.addView(bTorch, new LinearLayout.LayoutParams(lp));
+        buttons.addView(bReliable, lp);
+        buttons.addView(bProbe, new LinearLayout.LayoutParams(lp));
+        buttons2.addView(bPair, new LinearLayout.LayoutParams(lp));
         buttons2.addView(bShare, new LinearLayout.LayoutParams(lp));
         root.addView(buttons);
         root.addView(buttons2);
@@ -135,12 +137,15 @@ public class MainActivity extends Activity {
         out.setTypeface(Typeface.MONOSPACE);
         out.setTextSize(10);
         out.setTextIsSelectable(true);
-        out.setText("«Тест 2» (новое в v0.2): пара камер сразу, команды MediaTek, задержка вспышки, снимки RAW. "
-                + "Около 40 секунд. Телефон неподвижно (на стол или к стене), камерой на предмет в 30–60 см, "
-                + "в комнате не слишком светло — вспышка должна быть заметна. Фонарик будет мигать.\n\n"
-                + "«Проверка» — полный обзор камер и датчиков (как в v0.1).\n"
-                + "«Вспышка» — ступени яркости фонарика; результат допишется в текущий отчёт.\n"
-                + "«Поделиться» — отправить отчёт файлом.\n");
+        out.setText("Порядок: сначала «Надёжные», потом «Пара (риск)». «Обзор» — по желанию, он как в v0.1.\n\n"
+                + "«Надёжные» (около минуты): задержка вспышки, фокус как дальномер, снимки RAW с основной и "
+                + "широкоугольной, пара снимков по очереди, ступени фонарика. Телефон неподвижно (на стол или к стене), "
+                + "камерой на предмет в 30–60 см, в комнате не слишком светло. Фонарик будет мигать.\n\n"
+                + "«Пара (риск)» — обе камеры одновременно. В v0.2 похожий опыт подвесил драйвер камеры до "
+                + "перезагрузки; этот бережнее и сам останавливается. Запускайте последним.\n\n"
+                + "Перед каждым опытом зонд проверяет, что камера открывается. Если увидите «ДРАЙВЕР КАМЕРЫ В СБОЕ» — "
+                + "перезагрузите телефон.\n\n"
+                + "«Поделиться» — отправить отчёт файлом (он сохраняется после каждого опыта).\n");
         scroll.addView(out);
         root.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
@@ -151,24 +156,23 @@ public class MainActivity extends Activity {
         camHandler = new Handler(camThread.getLooper());
 
         bProbe.setOnClickListener(v -> {
-            if (busy) return;
-            if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
-                return;
-            }
+            if (busy || !hasCamera()) return;
             worker.execute(this::runProbe);
         });
-        bTest2.setOnClickListener(v -> {
-            if (busy) return;
-            if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
-                return;
-            }
-            worker.execute(this::runTest2);
+        bReliable.setOnClickListener(v -> {
+            if (busy || !hasCamera()) return;
+            worker.execute(this::runReliable);
         });
-        bTorch.setOnClickListener(v -> {
-            if (busy) return;
-            worker.execute(this::runTorchTest);
+        bPair.setOnClickListener(v -> {
+            if (busy || !hasCamera()) return;
+            new AlertDialog.Builder(this)
+                    .setTitle("Рискованный опыт")
+                    .setMessage("Обе камеры одновременно. Если драйвер камеры зависнет, камера не будет работать "
+                            + "до перезагрузки телефона (в v0.2 так и вышло, после перезагрузки всё в порядке). "
+                            + "Опыт сам остановится через 2 секунды без кадров. Запустить?")
+                    .setPositiveButton("Запустить", (d, w) -> worker.execute(this::runPair))
+                    .setNegativeButton("Отмена", null)
+                    .show();
         });
         bShare.setOnClickListener(v -> share());
     }
@@ -198,21 +202,65 @@ public class MainActivity extends Activity {
         return Math.round(v * getResources().getDisplayMetrics().density);
     }
 
+    private boolean hasCamera() {
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
+            return false;
+        }
+        return true;
+    }
+
     private void clearUi() {
         synchronized (report) {
             report.setLength(0);
         }
+        synchronized (uiPending) {
+            uiPending.setLength(0);
+        }
+        reportUri = null;
         runOnUiThread(() -> out.setText(""));
     }
+
+    // Строки на экран копятся и выводятся пачкой 4 раза в секунду: тысячи мелких обновлений экрана
+    // в v0.2 делали приложение похожим на зависшее.
+    private final StringBuilder uiPending = new StringBuilder();
+    private boolean uiPosted;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private static final int UI_MAX_CHARS = 60000;
 
     void log(String s) {
         synchronized (report) {
             report.append(s).append('\n');
         }
-        runOnUiThread(() -> {
-            out.append(s + "\n");
-            scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
-        });
+        synchronized (uiPending) {
+            uiPending.append(s).append('\n');
+            if (uiPosted) return;
+            uiPosted = true;
+        }
+        ui.postDelayed(this::flushUi, 250);
+    }
+
+    private void flushUi() {
+        String chunk;
+        synchronized (uiPending) {
+            chunk = uiPending.toString();
+            uiPending.setLength(0);
+            uiPosted = false;
+        }
+        if (chunk.isEmpty()) return;
+        out.append(chunk);
+        CharSequence t = out.getText();
+        if (t.length() > UI_MAX_CHARS) {
+            out.setText("…(начало — в файле отчёта)\n" + t.subSequence(t.length() - UI_MAX_CHARS / 2, t.length()));
+        }
+        scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+    }
+
+    /** Только в файл отчёта, не на экран: длинные списки ключей. */
+    void quiet(String s) {
+        synchronized (report) {
+            report.append(s).append('\n');
+        }
     }
 
     void section(String name) {
@@ -220,20 +268,41 @@ public class MainActivity extends Activity {
         log("################ " + name + " ################");
     }
 
-    // ---------------------------------------------------------------- главный прогон
+    // ---------------------------------------------------------------- опыты v0.3
 
-    private void runTest2() {
+    private String now() {
+        return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date());
+    }
+
+    private void runReliable() {
         busy = true;
         clearUi();
         try {
-            log("Scan3D зонд v" + VERSION + ", тест 2, " + new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date()));
+            log("Scan3D зонд v" + VERSION + ", надёжные опыты, " + now());
             deviceInfo();
-            new Probe2(this, camHandler).run();
-            section("КОНЕЦ ТЕСТА 2");
+            new Probe3(this, camHandler).run();
+            section("КОНЕЦ НАДЁЖНЫХ ОПЫТОВ");
         } catch (Throwable t) {
             log("ФАТАЛЬНАЯ ОШИБКА: " + t);
         } finally {
-            saveReport();
+            torchOff(getSystemService(CameraManager.class));
+            saveReport(true);
+            busy = false;
+        }
+    }
+
+    private void runPair() {
+        busy = true;
+        clearUi();
+        try {
+            log("Scan3D зонд v" + VERSION + ", пара камер (риск), " + now());
+            deviceInfo();
+            new Probe4(this, camHandler).run();
+            section("КОНЕЦ ОПЫТА С ПАРОЙ");
+        } catch (Throwable t) {
+            log("ФАТАЛЬНАЯ ОШИБКА: " + t);
+        } finally {
+            saveReport(true);
             busy = false;
         }
     }
@@ -266,7 +335,7 @@ public class MainActivity extends Activity {
         cameraClockOffsetsMs.clear();
         clearUi();
         try {
-            log("Scan3D зонд v" + VERSION + ", " + new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date()));
+            log("Scan3D зонд v" + VERSION + ", обзор, " + now());
             section("УСТРОЙСТВО");
             deviceInfo();
 
@@ -342,10 +411,10 @@ public class MainActivity extends Activity {
             props();
 
             section("КОНЕЦ");
-            saveReport();
+            saveReport(true);
         } catch (Throwable t) {
             log("ФАТАЛЬНАЯ ОШИБКА: " + t);
-            saveReport();
+            saveReport(true);
         } finally {
             busy = false;
         }
@@ -912,11 +981,10 @@ public class MainActivity extends Activity {
 
     private volatile String torchOnId;
 
-    private void runTorchTest() {
-        busy = true;
+    /** Ступени яркости фонарика (камера должна быть закрыта). Фонарик гаснет при любом исходе. */
+    void torchLevels() throws Exception {
         CameraManager cm = getSystemService(CameraManager.class);
         try {
-            section("ТЕСТ ФОНАРИКА");
             String flashId = null;
             for (String id : cm.getCameraIdList()) {
                 Boolean f = cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
@@ -953,13 +1021,8 @@ public class MainActivity extends Activity {
                 cm.setTorchMode(flashId, true);
                 Thread.sleep(1000);
             }
-        } catch (Throwable t) {
-            log("Ошибка теста фонарика: " + t);
         } finally {
-            // фонарик выключается при любом исходе, даже после ошибки
             torchOff(cm);
-            saveReport();
-            busy = false;
         }
     }
 
@@ -1000,24 +1063,33 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void saveReport() {
+    private volatile Uri reportUri;
+
+    /** Один файл на прогон: первый вызов создаёт, следующие перезаписывают. announce — сообщить на экране. */
+    void saveReport(boolean announce) {
         try {
             String text;
             synchronized (report) {
                 text = report.toString();
             }
-            ContentValues cv = new ContentValues();
-            cv.put(MediaStore.MediaColumns.DISPLAY_NAME, "scan3d_probe_" + stamp() + ".txt");
-            cv.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
-            cv.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/Scan3DProbe");
-            Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
-            if (uri != null) {
-                try (OutputStream os = getContentResolver().openOutputStream(uri)) {
-                    if (os != null) os.write(text.getBytes(StandardCharsets.UTF_8));
+            Uri uri = reportUri;
+            if (uri == null) {
+                ContentValues cv = new ContentValues();
+                cv.put(MediaStore.MediaColumns.DISPLAY_NAME, "scan3d_probe_" + stamp() + ".txt");
+                cv.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+                cv.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/Scan3DProbe");
+                uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                if (uri == null) {
+                    log("Загрузки не приняли файл отчёта");
+                    return;
                 }
-                lastReportUri = uri;
-                log("Отчёт сохранён: Загрузки/Scan3DProbe. Кнопка «Поделиться» отправит его файлом.");
+                reportUri = uri;
             }
+            try (OutputStream os = getContentResolver().openOutputStream(uri, "wt")) {
+                if (os != null) os.write(text.getBytes(StandardCharsets.UTF_8));
+            }
+            lastReportUri = uri;
+            if (announce) log("Отчёт сохранён: Загрузки/Scan3DProbe. Кнопка «Поделиться» отправит его файлом.");
         } catch (Throwable t) {
             log("ошибка сохранения отчёта: " + t);
         }
@@ -1026,7 +1098,7 @@ public class MainActivity extends Activity {
     private void share() {
         Uri uri = lastReportUri;
         if (uri == null) {
-            out.append("\nСначала нажмите «Проверка» — отчёта ещё нет.\n");
+            out.append("\nСначала запустите опыт — отчёта ещё нет.\n");
             return;
         }
         Intent i = new Intent(Intent.ACTION_SEND);
