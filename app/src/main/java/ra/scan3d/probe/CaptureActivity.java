@@ -75,6 +75,9 @@ public class CaptureActivity extends Activity implements SensorEventListener {
 
     // ---- интерфейс
     private AspectTextureView preview;
+    private CloudView live3d;          // живое облако поверх просмотра
+    private LiveRecon live;
+    private volatile String liveNote = "";
     private TextView status;
     private Button bStart, bShot, bTorch;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -142,7 +145,33 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         });
 
         preview = new AspectTextureView(this);
-        root.addView(preview, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        android.widget.FrameLayout box = new android.widget.FrameLayout(this);
+        box.addView(preview, new android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.MATCH_PARENT, android.widget.FrameLayout.LayoutParams.WRAP_CONTENT));
+        live3d = new CloudView(this, true);
+        live3d.setZOrderOnTop(true); // окно облака поверх изображения камеры
+        android.widget.FrameLayout.LayoutParams lp3 = new android.widget.FrameLayout.LayoutParams(dp(170), dp(170),
+                android.view.Gravity.TOP | android.view.Gravity.END);
+        lp3.setMargins(dp(6), dp(6), dp(6), dp(6));
+        box.addView(live3d, lp3);
+        live3d.setVisibility(android.view.View.INVISIBLE);
+        root.addView(box, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        live = new LiveRecon(this, new LiveRecon.Listener() {
+            @Override
+            public void onCloud(CloudView.Cloud c, int images, long ms) {
+                ui.post(() -> {
+                    live3d.setVisibility(android.view.View.VISIBLE);
+                    live3d.setCloud(c);
+                    liveNote = String.format(Locale.US, "живое облако: сошлось %d из %d снимков, точек %d (%.1f с)",
+                            c.cams, images, c.n - c.cams, ms / 1000.0);
+                });
+            }
+
+            @Override
+            public void onStatus(String st) {
+                liveNote = st;
+            }
+        });
 
         status = new TextView(this);
         status.setTypeface(Typeface.MONOSPACE);
@@ -234,6 +263,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        live3d.onResume();
         Sensor g = sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
         Sensor rv = sm.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR);
         if (g != null) sm.registerListener(this, g, SensorManager.SENSOR_DELAY_FASTEST, sensH);
@@ -255,6 +285,8 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         }
         sm.unregisterListener(this);
         camH.post(this::closeCamera);
+        live.cancel();
+        live3d.onPause();
         super.onPause();
     }
 
@@ -501,6 +533,12 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         }
         scanName = "scan_" + MainActivity.stamp();
         scanPath = "Download/Scan3D/" + scanName;
+        live.start(scanName, fx, cx, cy);
+        liveNote = "живое облако: появится после 3 снимков";
+        ui.post(() -> {
+            live3d.setCloud(null);
+            live3d.setVisibility(android.view.View.INVISIBLE);
+        });
         shots = 0;
         blurred = 0;
         synchronized (framesCsv) {
@@ -677,6 +715,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         inFlight = false;
         final byte[] img = c.img;
         writer.execute(() -> save(path, file, "image/jpeg", img));
+        if (c.blur <= BLUR_MAX_PX) live.addImage(file, img); // живое облако — только по резким
         final boolean bad = c.blur > BLUR_MAX_PX;
         final double blur = c.blur;
         ui.post(() -> {
@@ -855,6 +894,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
                         1e9 / lockedExp, lockedIso, distCm(lockedFocus), dark ? "  — МАЛО СВЕТА" : ""));
             }
             if (!lastShotNote.isEmpty()) s.append('\n').append(lastShotNote).append('\n');
+            if (!liveNote.isEmpty()) s.append('\n').append(liveNote).append('\n');
             status.setText(s);
             if (resumed) ui.postDelayed(this, 150);
         }
