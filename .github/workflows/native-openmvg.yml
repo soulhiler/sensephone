@@ -1,0 +1,83 @@
+name: native-openmvg
+
+# Сборка программ OpenMVG (положения камер по снимкам) под процессор телефона (arm64-v8a).
+# Результат — релиз native-openmvg с архивом программ; сборка приложения берёт их оттуда.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/native-openmvg.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Исходники OpenMVG
+        run: |
+          git clone --recursive --depth 1 --branch v2.1 https://github.com/openMVG/openMVG.git omvg
+          cd omvg && git log -1 --format='%H %cd'
+
+      - name: Настройка под Android
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          echo "NDK: $NDK"; ls "$NDK" | head
+          cmake -S omvg/src -B build \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTARGET_ARCHITECTURE=none \
+            -DOpenMVG_BUILD_SOFTWARES=ON -DOpenMVG_BUILD_GUI_SOFTWARES=OFF \
+            -DOpenMVG_BUILD_TESTS=OFF -DOpenMVG_BUILD_EXAMPLES=OFF -DOpenMVG_BUILD_DOC=OFF \
+            -DOpenMVG_BUILD_COVERAGE=OFF -DOpenMVG_USE_OPENCV=OFF -DOpenMVG_USE_OPENMP=ON \
+            -DCMAKE_EXE_LINKER_FLAGS="-static-openmp" 2>&1 | tee configure.log
+
+      - name: Сборка нужных программ
+        run: |
+          cmake --build build -j4 --target \
+            openMVG_main_SfMInit_ImageListing \
+            openMVG_main_ComputeFeatures \
+            openMVG_main_PairGenerator \
+            openMVG_main_ComputeMatches \
+            openMVG_main_GeometricFilter \
+            openMVG_main_SfM \
+            openMVG_main_ComputeSfM_DataColor \
+            openMVG_main_openMVG2openMVS \
+            openMVG_main_ConvertSfM_DataFormat 2>&1 | tail -200
+
+      - name: Упаковка
+        run: |
+          mkdir -p out
+          for f in $(find build -type f -name 'openMVG_main_*' -perm -u+x); do
+            n=$(basename "$f" | sed 's/^openMVG_main_//')
+            cp "$f" "out/libomvg_${n}.so"
+          done
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          STRIP=$(ls "$NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip | head -1)
+          for f in out/*.so; do "$STRIP" "$f"; done
+          file out/* ; ls -l out
+          # какие системные библиотеки нужны программам (должны быть только из Android)
+          READELF=$(ls "$NDK"/toolchains/llvm/prebuilt/*/bin/llvm-readelf | head -1)
+          for f in out/*.so; do echo "== $f"; "$READELF" -d "$f" | grep NEEDED || true; done
+          tar -czf openmvg-android-arm64.tar.gz -C out .
+
+      - name: Публикация
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view native-openmvg >/dev/null 2>&1 || \
+            gh release create native-openmvg --title "OpenMVG для Android (arm64)" \
+              --notes "Программы OpenMVG v2.1, собранные под процессор телефона. Используются приложением Scan3D."
+          gh release upload native-openmvg openmvg-android-arm64.tar.gz --clobber
+
+      - name: Журналы при сбое
+        if: failure()
+        run: |
+          tail -100 configure.log || true
+          find build -name CMakeError.log -exec tail -60 {} \; || true
