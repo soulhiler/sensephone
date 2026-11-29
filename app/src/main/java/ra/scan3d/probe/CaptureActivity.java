@@ -63,9 +63,12 @@ public class CaptureActivity extends Activity implements SensorEventListener {
 
     // ---- настройки съёмки
     private static final double STEP_DEG = 10;            // поворот телефона между снимками
-    private static final long EXP_MAX_NS = 10_000_000L;   // выдержка не длиннее 1/100 с — меньше смаза
-    private static final int ISO_MAX = 2000;              // выше — слишком шумно
-    private static final double BLUR_MAX_PX = 2.0;        // допустимый смаз от поворота, пикселей
+    private static final long EXP_SHORT_NS = 10_000_000L; // обычно выдержка не длиннее 1/100 с — меньше смаза
+    private static final long EXP_LONG_NS = 20_000_000L;  // в полутьме до 1/50 с — приложение дольше ждёт неподвижности
+    private static final int ISO_SOFT = 1600;             // до этой чувствительности шум терпимый
+    private static final int ISO_MAX = 3200;              // выше — слишком шумно
+    // допустимый смаз на полном снимке 4624 пкс; при расчёте снимки уменьшаются до 1600 — там это ~1,4 пкс
+    private static final double BLUR_MAX_PX = 4.0;
     private static final long STILL_WINDOW_NS = 120_000_000L; // сколько телефон должен быть спокоен перед снимком
     private static final String CAM = "0";
     private static final int REQ_CAMERA = 1;
@@ -448,6 +451,23 @@ public class CaptureActivity extends Activity implements SensorEventListener {
 
     // ================================================================ съёмка
 
+    /**
+     * Та же яркость, что выбрала автоматика (выдержка × чувствительность), но короче выдержка — меньше смаз.
+     * Сначала 1/100 с; если для неё нужна чувствительность выше 1600 — выдержка удлиняется до 1/50 с.
+     * Возвращает {выдержка нс, чувствительность, 1 если света всё равно не хватает}.
+     */
+    static long[] plan(double light) {
+        long exp = (long) Math.min(light / 100, EXP_SHORT_NS); // при ярком свете автоматика сама даёт короткую выдержку
+        exp = Math.max(exp, 100_000L);
+        double iso = light / exp;
+        if (iso > ISO_SOFT) {
+            exp = (long) Math.min(EXP_LONG_NS, Math.max(EXP_SHORT_NS, light / ISO_SOFT));
+            iso = light / exp;
+        }
+        boolean dark = iso > ISO_MAX;
+        return new long[]{exp, Math.round(Math.max(50, Math.min(iso, ISO_MAX))), dark ? 1 : 0};
+    }
+
     private void startScan() {
         TotalCaptureResult r = lastPrev;
         if (ss == null || r == null) {
@@ -461,14 +481,11 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             camError = "камера не сообщила выдержку или фокус";
             return;
         }
-        // та же яркость, но выдержка короче (меньше смаз), недостающее — чувствительностью
-        double light = (double) e * s;
-        lockedExp = Math.min(e, EXP_MAX_NS);
-        long iso = Math.round(light / lockedExp);
+        long[] pl = plan((double) e * s);
+        lockedExp = pl[0];
         Range<Integer> isoR = cc.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
-        int isoTop = Math.min(ISO_MAX, isoR == null ? ISO_MAX : isoR.getUpper());
-        dark = iso > isoTop;
-        lockedIso = (int) Math.max(isoR == null ? 50 : isoR.getLower(), Math.min(iso, isoTop));
+        lockedIso = (int) Math.max(isoR == null ? 50 : isoR.getLower(), Math.min(pl[1], isoR == null ? ISO_MAX : isoR.getUpper()));
+        dark = pl[2] == 1;
         lockedFocus = f;
         try {
             CaptureRequest.Builder b = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
@@ -587,7 +604,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         final boolean bad = blurPx > BLUR_MAX_PX;
         ui.post(() -> {
             preview.performHapticFeedback(bad ? HapticFeedbackConstants.REJECT : HapticFeedbackConstants.CONFIRM);
-            lastShotNote = String.format(Locale.US, "снимок %d: смаз %.1f пкс%s", idx, blurPx, bad ? " — СМАЗАН, сделайте ещё раз отсюда" : "");
+            lastShotNote = bad ? String.format(Locale.US, "снимок %d смазан (%.1f пкс) — замрите, переснимет отсюда же", idx, blurPx) : "";
         });
         if (bad) {
             synchronized (qLock) {
@@ -728,7 +745,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         @Override
         public void run() {
             StringBuilder s = new StringBuilder();
-            if (camError != null) s.append("! ").append(camError).append('\n');
+            if (camError != null) s.append("! ").append(camError).append("\n\n");
             if (!scanning) {
                 TotalCaptureResult r = lastPrev;
                 if (r != null) {
@@ -736,26 +753,29 @@ public class CaptureActivity extends Activity implements SensorEventListener {
                     Integer iso = r.get(CaptureResult.SENSOR_SENSITIVITY);
                     Float f = r.get(CaptureResult.LENS_FOCUS_DISTANCE);
                     if (e != null && iso != null) {
-                        double light = (double) e * iso / EXP_MAX_NS;
-                        s.append(String.format(Locale.US, "Свет: %s (при 1/100 с нужна чувствительность %.0f)\n",
-                                light > ISO_MAX ? "МАЛО — снимки будут тёмные или смазанные" : "хватает", light));
+                        long[] pl = plan((double) e * iso);
+                        String verdict = pl[2] == 1 ? "МАЛО — включите весь свет или «Фонарик»"
+                                : pl[0] > EXP_SHORT_NS ? "терпимо — замирать придётся дольше"
+                                : "хорошо";
+                        s.append("Свет: ").append(verdict).append('\n');
                     }
-                    if (f != null) s.append("Фокус сейчас: ").append(distCm(f)).append('\n');
+                    if (f != null) s.append("До предмета по фокусу: ").append(distCm(f)).append('\n');
                 }
-                s.append("\nНаведите на предмет, дождитесь резкости, нажмите «Старт».\n"
-                        + "Яркость, фокус и цвет закрепятся на всю съёмку.\n"
-                        + "Обходите предмет по кругу, держа его в центре. Через каждые "
-                        + (int) STEP_DEG + "° поворота на секунду замрите — снимок сделается сам (телефон коротко дрогнет).\n"
-                        + "Два-три круга на разной высоте. Свет — яркий и ровный, без резких теней.\n");
+                s.append("\nКАК СНИМАТЬ\n"
+                        + "1. Предмет — матовый, с рисунком, на ковре или газете (гладкий стол не годится: глазу не за что зацепиться).\n"
+                        + "2. Предмет в центре, на полкадра. Дождитесь резкости — «Старт».\n"
+                        + "3. Идите вокруг предмета маленькими шагами. После каждого шага замрите на секунду — телефон дрогнет, снимок сделан.\n"
+                        + "4. Два круга: сверху и сбоку. Нужно 30–40 снимков. Потом «Стоп».\n"
+                        + "5. «Расчёт» → верхняя (последняя) съёмка.\n");
             } else {
-                s.append(String.format(Locale.US, "СЪЁМКА  снимков: %d (смазанных %d)\n", shots, blurred));
-                s.append(String.format(Locale.US, "выдержка %.1f мс, ISO %d, фокус %s%s\n",
-                        lockedExp / 1e6, lockedIso, distCm(lockedFocus), dark ? "  — МАЛО СВЕТА" : ""));
+                s.append(String.format(Locale.US, "СНЯТО: %d из 30–40   (смазанных %d)\n", shots, blurred));
                 double a = angleSinceLast;
-                s.append(a >= 999 ? "первый снимок — замрите\n"
-                        : String.format(Locale.US, "поворот с прошлого снимка: %.0f° из %.0f°\n", a, STEP_DEG));
-                if (waitingStill) s.append(">>> ЗАМРИТЕ <<<\n");
-                s.append(String.format(Locale.US, "дрожь сейчас: %.1f °/с\n", rateNowDps));
+                if (inFlight) s.append("\n   ✓ снимаю…\n");
+                else if (waitingStill) s.append("\n   ✋ ЗАМРИТЕ\n");
+                else if (a >= 999) s.append("\n   ✋ замрите — первый снимок\n");
+                else s.append(String.format(Locale.US, "\n   → шагайте дальше по кругу (%.0f° из %.0f°)\n", Math.min(a, STEP_DEG), STEP_DEG));
+                s.append(String.format(Locale.US, "\nвыдержка 1/%.0f с, ISO %d, фокус %s%s\n",
+                        1e9 / lockedExp, lockedIso, distCm(lockedFocus), dark ? "  — МАЛО СВЕТА" : ""));
             }
             if (!lastShotNote.isEmpty()) s.append('\n').append(lastShotNote).append('\n');
             status.setText(s);

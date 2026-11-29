@@ -46,7 +46,10 @@ import java.util.concurrent.Executors;
 public class ProcessActivity extends Activity {
 
     private static final int WORK_WIDTH = 1600;   // снимки уменьшаются до этой ширины — быстрее и хватает для положений камеры
-    private static final double BLUR_MAX_PX = 2.0; // смазанные по гироскопу снимки в расчёт не идут
+    // смазанные по гироскопу снимки в расчёт не идут; смаз — в пикселях полного снимка 4624,
+    // после уменьшения до 1600 это ~1,5 пкс — на столько особые точки ещё находятся
+    private static final double BLUR_MAX_PX = 4.5;
+    private static final int MIN_SHOTS = 5;
 
     private LinearLayout list;
     private TextView out;
@@ -78,7 +81,7 @@ public class ProcessActivity extends Activity {
         title.setTextSize(15);
         root.addView(title);
         TextView hint = new TextView(this);
-        hint.setText("Выберите съёмку. Во время расчёта не уходите с этого экрана — телефон будет тёплым.");
+        hint.setText("Нажмите на съёмку (сверху — последняя). Во время расчёта не уходите с этого экрана — телефон будет тёплым.");
         hint.setTextSize(12);
         root.addView(hint);
 
@@ -154,7 +157,9 @@ public class ProcessActivity extends Activity {
         for (String s : scans) {
             Button b = new Button(this);
             b.setAllCaps(false);
-            b.setText(s.replace("scan_", "Съёмка ").replaceFirst("(\\d{4})(\\d{2})(\\d{2})_(\\d{2})(\\d{2})(\\d{2})", "$3.$2.$1 $4:$5:$6"));
+            int[] cnt = countShots(s);
+            b.setText(s.replace("scan_", "").replaceFirst("(\\d{4})(\\d{2})(\\d{2})_(\\d{2})(\\d{2})(\\d{2})", "$3.$2 $4:$5")
+                    + "  —  снимков " + cnt[0] + ", резких " + cnt[1] + (cnt[1] < MIN_SHOTS ? "  (мало)" : ""));
             b.setOnClickListener(v -> {
                 if (busy) return;
                 busy = true;
@@ -177,6 +182,26 @@ public class ProcessActivity extends Activity {
             });
             list.addView(b);
         }
+    }
+
+    /** {всего снимков, резких} по frames.csv съёмки. */
+    private int[] countShots(String scan) {
+        int all = 0, sharp = 0;
+        try {
+            Map<String, Uri> files = listFiles("Download/Scan3D/" + scan + "/");
+            for (String line : readText(files.get("frames.csv")).split("\n")) {
+                String[] f = line.split(",");
+                if (f.length < 10 || f[0].equals("idx")) continue;
+                all++;
+                try {
+                    if (Double.parseDouble(f[9]) <= BLUR_MAX_PX) sharp++;
+                } catch (NumberFormatException e) {
+                    sharp++;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return new int[]{all, sharp};
     }
 
     // ================================================================ расчёт
@@ -223,8 +248,10 @@ public class ProcessActivity extends Activity {
             }
         }
         log("Резких снимков: " + keep.size() + ", смазанных отброшено: " + dropped);
-        if (keep.size() < 3) {
-            log("Слишком мало снимков для расчёта.");
+        if (keep.size() < MIN_SHOTS) {
+            log("");
+            log("Мало резких снимков: " + keep.size() + ". Для расчёта нужно хотя бы " + MIN_SHOTS + ", для хорошей модели — 30–40.");
+            log("Переснимите: «Старт», обойти предмет по кругу, замирая после каждого шага, пока телефон не дрогнет; потом «Стоп».");
             return;
         }
 
