@@ -160,8 +160,17 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         row.addView(bStart, lp);
         row.addView(bShot, new LinearLayout.LayoutParams(lp));
         row.addView(bTorch, new LinearLayout.LayoutParams(lp));
-        row.addView(bProbe, new LinearLayout.LayoutParams(lp));
         root.addView(row);
+        LinearLayout row2 = new LinearLayout(this);
+        Button bProcess = new Button(this);
+        bProcess.setText("Расчёт");
+        row2.addView(bProcess, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 2f));
+        row2.addView(bProbe, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        root.addView(row2);
+        bProcess.setOnClickListener(v -> {
+            if (scanning) return;
+            startActivity(new Intent(this, ProcessActivity.class));
+        });
         setContentView(root);
 
         bStart.setOnClickListener(v -> {

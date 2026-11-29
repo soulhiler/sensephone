@@ -1,0 +1,463 @@
+package ra.scan3d.probe;
+
+import android.app.Activity;
+import android.content.ContentUris;
+import android.content.ContentValues;
+import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Typeface;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.provider.MediaStore;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * Расчёт на телефоне, шаг 1: где стояла камера при каждом снимке и редкое облако точек.
+ * Считают программы OpenMVG, собранные под процессор телефона и вложенные в приложение
+ * (лежат в папке библиотек как libomvg_*.so). Результат — в папке съёмки, подпапка sfm/.
+ */
+public class ProcessActivity extends Activity {
+
+    private static final int WORK_WIDTH = 1600;   // снимки уменьшаются до этой ширины — быстрее и хватает для положений камеры
+    private static final double BLUR_MAX_PX = 2.0; // смазанные по гироскопу снимки в расчёт не идут
+
+    private LinearLayout list;
+    private TextView out;
+    private ScrollView scroll;
+    private Button bStop;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private volatile boolean busy, stopRequested;
+    private volatile Process current;
+    private final StringBuilder log = new StringBuilder();
+    private final StringBuilder uiPending = new StringBuilder();
+    private boolean uiPosted;
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        final int pad = dp(8);
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            v.setPadding(pad + insets.getSystemWindowInsetLeft(), pad + insets.getSystemWindowInsetTop(),
+                    pad + insets.getSystemWindowInsetRight(), pad + insets.getSystemWindowInsetBottom());
+            return insets;
+        });
+        TextView title = new TextView(this);
+        title.setText("Расчёт на телефоне: положения камеры и облако точек");
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextSize(15);
+        root.addView(title);
+        TextView hint = new TextView(this);
+        hint.setText("Выберите съёмку. Во время расчёта не уходите с этого экрана — телефон будет тёплым.");
+        hint.setTextSize(12);
+        root.addView(hint);
+
+        ScrollView listScroll = new ScrollView(this);
+        list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        listScroll.addView(list);
+        root.addView(listScroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(170)));
+
+        bStop = new Button(this);
+        bStop.setText("Остановить расчёт");
+        bStop.setEnabled(false);
+        bStop.setOnClickListener(v -> {
+            stopRequested = true;
+            Process p = current;
+            if (p != null) p.destroy();
+        });
+        root.addView(bStop);
+
+        scroll = new ScrollView(this);
+        out = new TextView(this);
+        out.setTypeface(Typeface.MONOSPACE);
+        out.setTextSize(10);
+        out.setTextIsSelectable(true);
+        scroll.addView(out);
+        root.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        setContentView(root);
+
+        if (!new File(bin("SfM")).exists()) {
+            log("В этой сборке нет программ расчёта (OpenMVG). Они появятся в следующей сборке.");
+        }
+        loadScans();
+    }
+
+    @Override
+    protected void onDestroy() {
+        stopRequested = true;
+        Process p = current;
+        if (p != null) p.destroy();
+        worker.shutdownNow();
+        super.onDestroy();
+    }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    // ================================================================ список съёмок
+
+    private void loadScans() {
+        list.removeAllViews();
+        List<String> scans = new ArrayList<>();
+        String[] proj = {MediaStore.MediaColumns.RELATIVE_PATH};
+        try (Cursor c = getContentResolver().query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, proj,
+                MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ? AND " + MediaStore.MediaColumns.DISPLAY_NAME + " = ?",
+                new String[]{"Download/Scan3D/scan_%", "frames.csv"},
+                MediaStore.MediaColumns.DATE_ADDED + " DESC")) {
+            while (c != null && c.moveToNext()) {
+                String rel = c.getString(0);
+                String name = rel.replaceAll("/+$", "");
+                name = name.substring(name.lastIndexOf('/') + 1);
+                if (!scans.contains(name)) scans.add(name);
+            }
+        } catch (Throwable t) {
+            log("Не смог прочитать список съёмок: " + t);
+        }
+        if (scans.isEmpty()) {
+            TextView t = new TextView(this);
+            t.setText("Съёмок пока нет (или они сделаны до переустановки приложения — к таким у приложения нет доступа).");
+            list.addView(t);
+            return;
+        }
+        for (String s : scans) {
+            Button b = new Button(this);
+            b.setAllCaps(false);
+            b.setText(s.replace("scan_", "Съёмка ").replaceFirst("(\\d{4})(\\d{2})(\\d{2})_(\\d{2})(\\d{2})(\\d{2})", "$3.$2.$1 $4:$5:$6"));
+            b.setOnClickListener(v -> {
+                if (busy) return;
+                busy = true;
+                stopRequested = false;
+                bStop.setEnabled(true);
+                synchronized (log) {
+                    log.setLength(0);
+                }
+                out.setText("");
+                worker.execute(() -> {
+                    try {
+                        process(s);
+                    } catch (Throwable t) {
+                        log("ОШИБКА: " + t);
+                    } finally {
+                        busy = false;
+                        ui.post(() -> bStop.setEnabled(false));
+                    }
+                });
+            });
+            list.addView(b);
+        }
+    }
+
+    // ================================================================ расчёт
+
+    private String bin(String tool) {
+        return getApplicationInfo().nativeLibraryDir + "/libomvg_" + tool + ".so";
+    }
+
+    private void process(String scan) throws Exception {
+        long t0 = SystemClock.elapsedRealtime();
+        log("Съёмка " + scan);
+        if (!new File(bin("SfM")).exists()) {
+            log("Нет программ расчёта в этой сборке приложения.");
+            return;
+        }
+        String rel = "Download/Scan3D/" + scan + "/";
+        Map<String, Uri> files = listFiles(rel);
+
+        // 1. какие снимки резкие (frames.csv) и номинальная калибровка (cameras.txt)
+        List<String> keep = new ArrayList<>();
+        int dropped = 0;
+        String frames = readText(files.get("frames.csv"));
+        for (String line : frames.split("\n")) {
+            String[] f = line.split(",");
+            if (f.length < 10 || f[0].equals("idx")) continue;
+            double blur;
+            try {
+                blur = Double.parseDouble(f[9]);
+            } catch (NumberFormatException e) {
+                blur = 0;
+            }
+            if (blur <= BLUR_MAX_PX && files.containsKey(f[1])) keep.add(f[1]);
+            else dropped++;
+        }
+        double fx = 3356.56, cx = 2312, cy = 1736, fullW = 4624;
+        String cams = files.containsKey("cameras.txt") ? readText(files.get("cameras.txt")) : "";
+        for (String line : cams.split("\n")) {
+            String[] f = line.trim().split("\\s+");
+            if (f.length >= 8 && f[0].equals("1") && f[1].equals("PINHOLE")) {
+                fullW = Double.parseDouble(f[2]);
+                fx = Double.parseDouble(f[4]);
+                cx = Double.parseDouble(f[6]);
+                cy = Double.parseDouble(f[7]);
+            }
+        }
+        log("Резких снимков: " + keep.size() + ", смазанных отброшено: " + dropped);
+        if (keep.size() < 3) {
+            log("Слишком мало снимков для расчёта.");
+            return;
+        }
+
+        // 2. рабочая папка и уменьшенные копии снимков
+        File work = new File(getFilesDir(), "work/" + scan);
+        deleteTree(work);
+        File images = new File(work, "images");
+        if (!images.mkdirs()) throw new Exception("не создал рабочую папку");
+        step("1/6 уменьшаю снимки до ширины " + WORK_WIDTH);
+        int done = 0;
+        int wOut = WORK_WIDTH, hOut = 0;
+        for (String name : keep) {
+            if (stopRequested) return;
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inSampleSize = 2;
+            Bitmap bm;
+            try (InputStream is = getContentResolver().openInputStream(files.get(name))) {
+                bm = BitmapFactory.decodeStream(is, null, o);
+            }
+            if (bm == null) {
+                log("  не прочитался " + name);
+                continue;
+            }
+            hOut = Math.round((float) WORK_WIDTH * bm.getHeight() / bm.getWidth());
+            Bitmap sc = Bitmap.createScaledBitmap(bm, wOut, hOut, true);
+            if (sc != bm) bm.recycle();
+            try (OutputStream os = new FileOutputStream(new File(images, name))) {
+                sc.compress(Bitmap.CompressFormat.JPEG, 95, os);
+            }
+            sc.recycle();
+            if (++done % 10 == 0) log("  " + done + " из " + keep.size());
+        }
+        double s = WORK_WIDTH / fullW;
+        String k = String.format(Locale.US, "%.3f;0;%.3f;0;%.3f;%.3f;0;0;1", fx * s, cx * s, fx * s, cy * s);
+        log(String.format(Locale.US, "  готово: %d снимков %dx%d, начальная калибровка f=%.1f пкс", done, wOut, hOut, fx * s));
+
+        // 3. OpenMVG по шагам
+        File m = new File(work, "matches");
+        File r = new File(work, "reconstruction");
+        String pairMode = done <= 150 ? "EXHAUSTIVE" : "CONTIGUOUS";
+        step("2/6 описание снимков и камеры");
+        if (!run(work, "SfMInit_ImageListing", "-i", images.getPath(), "-o", m.getPath(), "-k", k, "-c", "3", "-g", "1")) return;
+        step("3/6 особые точки на снимках (SIFT)");
+        if (!run(work, "ComputeFeatures", "-i", m + "/sfm_data.json", "-o", m.getPath(), "-m", "SIFT", "-p", "NORMAL")) return;
+        step("4/6 сопоставление снимков (" + (pairMode.equals("EXHAUSTIVE") ? "все пары" : "соседние") + ")");
+        if (!run(work, "PairGenerator", "-i", m + "/sfm_data.json", "-o", m + "/pairs.bin", "-m", pairMode, "-c", "30")) return;
+        if (!run(work, "ComputeMatches", "-i", m + "/sfm_data.json", "-p", m + "/pairs.bin", "-o", m + "/matches.putative.bin")) return;
+        if (!run(work, "GeometricFilter", "-i", m + "/sfm_data.json", "-m", m + "/matches.putative.bin", "-g", "f", "-o", m + "/matches.f.bin")) return;
+        step("5/6 положения камеры и точки");
+        if (!run(work, "SfM", "-s", "INCREMENTAL", "-i", m + "/sfm_data.json", "-m", m.getPath(), "-M", "matches.f.bin", "-o", r.getPath())) return;
+        step("6/6 облако точек в цвете");
+        run(work, "ComputeSfM_DataColor", "-i", r + "/sfm_data.bin", "-o", r + "/cloud_and_poses.ply");
+        run(work, "ConvertSfM_DataFormat", "-i", r + "/sfm_data.bin", "-o", r + "/cameras.json", "-V", "-I", "-E");
+
+        // 4. итог
+        String summary = summarize(r, done, t0);
+        log("");
+        log(summary);
+        String outRel = rel + "sfm/";
+        save(outRel, "cloud_and_poses.ply", new File(r, "cloud_and_poses.ply"));
+        save(outRel, "sfm_data.bin", new File(r, "sfm_data.bin"));
+        save(outRel, "cameras.json", new File(r, "cameras.json"));
+        saveBytes(outRel, "summary.txt", summary.getBytes(StandardCharsets.UTF_8));
+        String logText;
+        synchronized (log) {
+            logText = log.toString();
+        }
+        saveBytes(outRel, "log.txt", logText.getBytes(StandardCharsets.UTF_8));
+        log("Сохранено: Загрузки/Scan3D/" + scan + "/sfm/ — облако точек cloud_and_poses.ply, журнал log.txt");
+    }
+
+    private String summarize(File r, int images, long t0) {
+        StringBuilder sb = new StringBuilder("ИТОГ\n");
+        try {
+            JSONObject j = new JSONObject(readFile(new File(r, "cameras.json")));
+            int views = j.getJSONArray("views").length();
+            int poses = j.getJSONArray("extrinsics").length();
+            sb.append(String.format(Locale.US, "Сошлось снимков: %d из %d\n", poses, views));
+            String intr = j.getJSONArray("intrinsics").getJSONObject(0).toString();
+            Double f = CamKit.firstNumber(intr.replaceAll(".*\"focal_length\":", ""));
+            if (f != null) sb.append(String.format(Locale.US, "Фокусное после уточнения: %.1f пкс\n", f));
+        } catch (Throwable t) {
+            sb.append("Положения камер не прочитались: ").append(t.getMessage()).append('\n');
+        }
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(new File(r, "cloud_and_poses.ply")), StandardCharsets.US_ASCII))) {
+            String line;
+            while ((line = br.readLine()) != null && !line.startsWith("end_header")) {
+                if (line.startsWith("element vertex")) sb.append("Точек в облаке (вместе с положениями камер): ").append(line.substring(15).trim()).append('\n');
+            }
+        } catch (Throwable ignored) {
+        }
+        sb.append(String.format(Locale.US, "Время расчёта: %.1f мин\n", (SystemClock.elapsedRealtime() - t0) / 60000.0));
+        return sb.toString();
+    }
+
+    /** Запуск одной программы OpenMVG; вывод — в журнал. */
+    private boolean run(File dir, String tool, String... args) throws Exception {
+        if (stopRequested) {
+            log("Остановлено.");
+            return false;
+        }
+        List<String> cmd = new ArrayList<>();
+        cmd.add(bin(tool));
+        for (String a : args) cmd.add(a);
+        ProcessBuilder pb = new ProcessBuilder(cmd).directory(dir).redirectErrorStream(true);
+        pb.environment().put("TMPDIR", getCacheDir().getPath());
+        long t = SystemClock.elapsedRealtime();
+        Process p = pb.start();
+        current = p;
+        StringBuilder line = new StringBuilder();
+        try (InputStream is = p.getInputStream()) {
+            int ch;
+            while ((ch = is.read()) != -1) {
+                if (ch == '\n' || ch == '\r') {
+                    if (line.length() > 0) {
+                        String sline = line.toString();
+                        // полосы прогресса из звёздочек в журнал не пишем
+                        if (!sline.matches("[\\s*|0-9%-]*")) log("  " + sline);
+                        line.setLength(0);
+                    }
+                } else if (line.length() < 400) {
+                    line.append((char) ch);
+                }
+            }
+        }
+        int code = p.waitFor();
+        current = null;
+        log(String.format(Locale.US, "  [%s: код %d, %.0f с]", tool, code, (SystemClock.elapsedRealtime() - t) / 1000.0));
+        if (code != 0) {
+            log(stopRequested ? "Остановлено." : "Шаг не удался — расчёт остановлен. Журнал выше.");
+            return false;
+        }
+        return true;
+    }
+
+    private void step(String s) {
+        log("");
+        log("== " + s);
+    }
+
+    // ================================================================ файлы
+
+    private Map<String, Uri> listFiles(String rel) {
+        Map<String, Uri> m = new LinkedHashMap<>();
+        String[] proj = {MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME};
+        try (Cursor c = getContentResolver().query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, proj,
+                MediaStore.MediaColumns.RELATIVE_PATH + " = ?", new String[]{rel}, null)) {
+            while (c != null && c.moveToNext()) {
+                m.put(c.getString(1), ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, c.getLong(0)));
+            }
+        }
+        return m;
+    }
+
+    private String readText(Uri u) throws Exception {
+        if (u == null) return "";
+        try (InputStream is = getContentResolver().openInputStream(u)) {
+            return new String(readAll(is), StandardCharsets.UTF_8);
+        }
+    }
+
+    private static String readFile(File f) throws Exception {
+        try (InputStream is = new FileInputStream(f)) {
+            return new String(readAll(is), StandardCharsets.UTF_8);
+        }
+    }
+
+    private static byte[] readAll(InputStream is) throws Exception {
+        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[65536];
+        int n;
+        while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
+        return bos.toByteArray();
+    }
+
+    private void save(String rel, String name, File f) {
+        if (!f.exists()) return;
+        try {
+            saveBytes(rel, name, readAll(new FileInputStream(f)));
+        } catch (Throwable t) {
+            log("не сохранён " + name + ": " + t);
+        }
+    }
+
+    private void saveBytes(String rel, String name, byte[] data) {
+        try {
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+            v.put(MediaStore.MediaColumns.MIME_TYPE, name.endsWith(".txt") ? "text/plain" : "application/octet-stream");
+            v.put(MediaStore.MediaColumns.RELATIVE_PATH, rel);
+            Uri u = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+            if (u == null) throw new java.io.IOException("Загрузки не приняли файл");
+            try (OutputStream os = getContentResolver().openOutputStream(u)) {
+                if (os == null) throw new java.io.IOException("нет потока записи");
+                os.write(data);
+            }
+        } catch (Throwable t) {
+            log("не сохранён " + name + ": " + t);
+        }
+    }
+
+    private static void deleteTree(File f) {
+        if (!f.exists()) return;
+        File[] kids = f.listFiles();
+        if (kids != null) for (File k : kids) deleteTree(k);
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
+    }
+
+    // ================================================================ журнал на экране
+
+    private void log(String s) {
+        synchronized (log) {
+            log.append(s).append('\n');
+        }
+        synchronized (uiPending) {
+            uiPending.append(s).append('\n');
+            if (uiPosted) return;
+            uiPosted = true;
+        }
+        ui.postDelayed(this::flush, 300);
+    }
+
+    private void flush() {
+        String chunk;
+        synchronized (uiPending) {
+            chunk = uiPending.toString();
+            uiPending.setLength(0);
+            uiPosted = false;
+        }
+        out.append(chunk);
+        CharSequence t = out.getText();
+        if (t.length() > 40000) out.setText(t.subSequence(t.length() - 20000, t.length()));
+        scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+    }
+}

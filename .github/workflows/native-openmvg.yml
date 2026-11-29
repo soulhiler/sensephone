@@ -54,7 +54,12 @@ jobs:
             openMVG_main_SfM \
             openMVG_main_ComputeSfM_DataColor \
             openMVG_main_openMVG2openMVS \
-            openMVG_main_ConvertSfM_DataFormat 2>&1 | tail -200
+            openMVG_main_ConvertSfM_DataFormat -- -k > build.log 2>&1 || {
+              echo "=== ОШИБКИ СБОРКИ ==="
+              grep -n -E "error:|Error [0-9]|undefined reference|ld.lld: error" build.log | grep -v "^.*warning" | head -80
+              exit 1
+            }
+          tail -20 build.log
 
       - name: Упаковка
         run: |

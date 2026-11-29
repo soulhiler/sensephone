@@ -23,6 +23,13 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- расчёт на телефоне: открывается кнопкой «Расчёт» -->
+        <activity
+            android:name=".ProcessActivity"
+            android:exported="false"
+            android:label="Scan3D расчёт"
+            android:screenOrientation="portrait"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
         <!-- зонд камеры: открывается кнопкой «Зонд» -->
         <activity
             android:name=".MainActivity"
