@@ -325,13 +325,14 @@ final class Probe3 {
                         tag, d, cmOf(d), q.get(CaptureResult.LENS_FOCUS_DISTANCE),
                         Integer.valueOf(0).equals(q.get(CaptureResult.LENS_STATE)) ? "стоит" : "движется",
                         dac, Math.round(dacPred(d)), sh == null ? "?" : String.format(Locale.US, "%.0f", sh)));
+                Float actual = q.get(CaptureResult.LENS_FOCUS_DISTANCE);
                 if (sh != null && sh > bestSharp) {
                     bestSharp = sh;
-                    bestD = d;
+                    bestD = actual != null ? actual : d; // где линза стояла на самом деле, а не что заказано
                 }
             }
             if (bestD >= 0) {
-                a.log(tag + "РЕЗЧЕ ВСЕГО при " + f1(bestD) + " дптр → предмет в центре примерно на расстоянии " + cmOf(bestD)
+                a.log(tag + "РЕЗЧЕ ВСЕГО, когда линза стояла на " + f1(bestD) + " дптр → предмет в центре примерно на расстоянии " + cmOf(bestD)
                         + " (грубо: шаг прогона крупный)");
             }
             ss.stopRepeating();

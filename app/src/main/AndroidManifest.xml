@@ -8,18 +8,26 @@
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <application
-        android:label="Scan3D зонд"
+        android:label="Scan3D"
         android:icon="@android:drawable/ic_menu_camera"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:allowBackup="false">
+        <!-- главный экран — съёмка для сканера -->
         <activity
-            android:name=".MainActivity"
+            android:name=".CaptureActivity"
             android:exported="true"
+            android:screenOrientation="portrait"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- зонд камеры: открывается кнопкой «Зонд» -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="false"
+            android:label="Scan3D зонд"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
     </application>
 </manifest>
