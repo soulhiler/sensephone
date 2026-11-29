@@ -170,6 +170,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        // при закрытии приложения посреди теста — гасим фонарик
+        try {
+            torchOff(getSystemService(CameraManager.class));
+        } catch (Throwable ignored) {
+        }
         worker.shutdownNow();
         camThread.quitSafely();
     }
@@ -510,11 +515,18 @@ public class MainActivity extends Activity {
         final CountDownLatch openLatch = new CountDownLatch(1);
         final CameraDevice[] dev = new CameraDevice[1];
         final String[] openErr = new String[1];
+        // если камера откроется уже после того, как мы перестали ждать, — сразу закрыть её,
+        // чтобы она не осталась занятой для других приложений
+        final java.util.concurrent.atomic.AtomicBoolean gaveUp = new java.util.concurrent.atomic.AtomicBoolean(false);
         long t0 = SystemClock.elapsedRealtime();
         try {
             cm.openCamera(id, new CameraDevice.StateCallback() {
                 @Override
                 public void onOpened(CameraDevice d) {
+                    if (gaveUp.get()) {
+                        d.close();
+                        return;
+                    }
                     dev[0] = d;
                     openLatch.countDown();
                 }
@@ -538,7 +550,10 @@ public class MainActivity extends Activity {
             return;
         }
         if (!openLatch.await(6, TimeUnit.SECONDS)) {
-            log(tag + "не открылась за 6 с");
+            gaveUp.set(true);
+            // на случай гонки: открылась ровно в момент окончания ожидания
+            if (dev[0] != null) dev[0].close();
+            log(tag + "не открылась за 6 с (если откроется позже — будет сразу закрыта)");
             return;
         }
         if (dev[0] == null) {
@@ -841,11 +856,13 @@ public class MainActivity extends Activity {
 
     // ---------------------------------------------------------------- фонарик
 
+    private volatile String torchOnId;
+
     private void runTorchTest() {
         busy = true;
+        CameraManager cm = getSystemService(CameraManager.class);
         try {
             section("ТЕСТ ФОНАРИКА");
-            CameraManager cm = getSystemService(CameraManager.class);
             String flashId = null;
             for (String id : cm.getCameraIdList()) {
                 Boolean f = cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
@@ -866,6 +883,7 @@ public class MainActivity extends Activity {
                 log("Камера " + flashId + ": ступеней фонарика " + max + ", по умолчанию "
                         + cc.get(CameraCharacteristics.FLASH_INFO_STRENGTH_DEFAULT_LEVEL));
             }
+            torchOnId = flashId;
             if (Build.VERSION.SDK_INT >= 33 && max > 1) {
                 int step = Math.max(1, max / 8);
                 for (int lvl = 1; lvl <= max; lvl += step) {
@@ -881,14 +899,26 @@ public class MainActivity extends Activity {
                 cm.setTorchMode(flashId, true);
                 Thread.sleep(1000);
             }
-            cm.setTorchMode(flashId, false);
-            log("Фонарик выключен.");
         } catch (Throwable t) {
             log("Ошибка теста фонарика: " + t);
         } finally {
+            // фонарик выключается при любом исходе, даже после ошибки
+            torchOff(cm);
             saveReport();
             busy = false;
         }
+    }
+
+    private void torchOff(CameraManager cm) {
+        String id = torchOnId;
+        if (id == null) return;
+        try {
+            cm.setTorchMode(id, false);
+            log("Фонарик выключен.");
+        } catch (Throwable t) {
+            log("Не удалось выключить фонарик: " + t + " — выключите его в шторке уведомлений.");
+        }
+        torchOnId = null;
     }
 
     // ---------------------------------------------------------------- сохранение и отправка
