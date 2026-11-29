@@ -74,6 +74,9 @@ jobs:
           NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
           STRIP=$(ls "$NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip | head -1)
           for f in out/*.so; do "$STRIP" "$f"; done
+          # OpenMP из NDK: программы ссылаются на libomp.so, в Android её нет — кладём рядом
+          OMP=$(ls "$NDK"/toolchains/llvm/prebuilt/*/lib/clang/*/lib/linux/aarch64/libomp.so | head -1)
+          echo "libomp: $OMP"; cp "$OMP" out/libomp.so
           file out/* ; ls -l out
           # какие системные библиотеки нужны программам (должны быть только из Android)
           READELF=$(ls "$NDK"/toolchains/llvm/prebuilt/*/bin/llvm-readelf | head -1)

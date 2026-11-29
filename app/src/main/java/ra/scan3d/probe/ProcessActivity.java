@@ -331,6 +331,8 @@ public class ProcessActivity extends Activity {
         for (String a : args) cmd.add(a);
         ProcessBuilder pb = new ProcessBuilder(cmd).directory(dir).redirectErrorStream(true);
         pb.environment().put("TMPDIR", getCacheDir().getPath());
+        // libomp.so (параллельный счёт на всех ядрах) лежит рядом с программами
+        pb.environment().put("LD_LIBRARY_PATH", getApplicationInfo().nativeLibraryDir);
         long t = SystemClock.elapsedRealtime();
         Process p = pb.start();
         current = p;
