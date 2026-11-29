@@ -132,7 +132,8 @@ public class MainActivity extends Activity {
         out.setText("Нажмите «Проверка». Займёт около минуты: телефон по очереди откроет камеры, "
                 + "снимет кадр с каждой (кадры появятся в Галерее, папка Scan3DProbe) и замерит датчики. "
                 + "Телефон лучше положить на стол камерой к освещённому предмету.\n\n"
-                + "«Вспышка» — проверка ступеней яркости фонарика (фонарик мигнёт несколько раз).\n");
+                + "«Вспышка» — проверка ступеней яркости фонарика (фонарик мигнёт несколько раз). "
+                + "Нажимать после «Проверки»: результат допишется в тот же отчёт.\n");
         scroll.addView(out);
         root.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
@@ -885,6 +886,7 @@ public class MainActivity extends Activity {
         } catch (Throwable t) {
             log("Ошибка теста фонарика: " + t);
         } finally {
+            saveReport();
             busy = false;
         }
     }
