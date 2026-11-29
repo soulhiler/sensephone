@@ -133,8 +133,8 @@ public class ProcessActivity extends Activity {
         List<String> scans = new ArrayList<>();
         String[] proj = {MediaStore.MediaColumns.RELATIVE_PATH};
         try (Cursor c = getContentResolver().query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, proj,
-                MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ? AND " + MediaStore.MediaColumns.DISPLAY_NAME + " = ?",
-                new String[]{"Download/Scan3D/scan_%", "frames.csv"},
+                MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ? AND " + MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ? || '%'",
+                new String[]{"Download/Scan3D/scan%", "frames.csv"},
                 MediaStore.MediaColumns.DATE_ADDED + " DESC")) {
             while (c != null && c.moveToNext()) {
                 String rel = c.getString(0);
@@ -335,7 +335,7 @@ public class ProcessActivity extends Activity {
         Process p = pb.start();
         current = p;
         StringBuilder line = new StringBuilder();
-        try (InputStream is = p.getInputStream()) {
+        try (InputStream is = new java.io.BufferedInputStream(p.getInputStream())) {
             int ch;
             while ((ch = is.read()) != -1) {
                 if (ch == '\n' || ch == '\r') {
@@ -373,7 +373,13 @@ public class ProcessActivity extends Activity {
         try (Cursor c = getContentResolver().query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, proj,
                 MediaStore.MediaColumns.RELATIVE_PATH + " = ?", new String[]{rel}, null)) {
             while (c != null && c.moveToNext()) {
-                m.put(c.getString(1), ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, c.getLong(0)));
+                String name = c.getString(1);
+                Uri u = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, c.getLong(0));
+                m.put(name, u);
+                // на случай, если система дописала к имени своё расширение (frames.csv.bin и т. п.)
+                for (String base : new String[]{"frames.csv", "cameras.txt"}) {
+                    if (name.startsWith(base) && !m.containsKey(base)) m.put(base, u);
+                }
             }
         }
         return m;
