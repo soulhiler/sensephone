@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   build:
@@ -42,7 +43,8 @@ jobs:
             -DOpenMVG_BUILD_SOFTWARES=ON -DOpenMVG_BUILD_GUI_SOFTWARES=OFF \
             -DOpenMVG_BUILD_TESTS=OFF -DOpenMVG_BUILD_EXAMPLES=OFF -DOpenMVG_BUILD_DOC=OFF \
             -DOpenMVG_BUILD_COVERAGE=OFF -DOpenMVG_USE_OPENCV=OFF -DOpenMVG_USE_OPENMP=ON \
-            -DCMAKE_EXE_LINKER_FLAGS="-static-openmp" 2>&1 | tee configure.log
+            -DCMAKE_EXE_LINKER_FLAGS="-static-openmp" \
+            -DCMAKE_CXX_STANDARD_LIBRARIES="-llog" 2>&1 | tee configure.log
 
       - name: Сборка нужных программ
         run: |
@@ -86,6 +88,8 @@ jobs:
             gh release create native-openmvg --title "OpenMVG для Android (arm64)" \
               --notes "Программы OpenMVG v2.1, собранные под процессор телефона. Используются приложением Scan3D."
           gh release upload native-openmvg openmvg-android-arm64.tar.gz --clobber
+          # пересобрать приложение, чтобы новые программы попали внутрь
+          gh workflow run build.yml --ref main
 
       - name: Журналы при сбое
         if: failure()
