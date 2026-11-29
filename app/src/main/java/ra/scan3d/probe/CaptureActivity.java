@@ -304,7 +304,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
                 cy = k[3] * s;
             }
             ui.post(() -> preview.setAspect(prevSize.getHeight(), prevSize.getWidth())); // портрет: ширина:высота = 3:4
-            jpeg = ImageReader.newInstance(jpegSize.getWidth(), jpegSize.getHeight(), ImageFormat.JPEG, 3);
+            jpeg = ImageReader.newInstance(jpegSize.getWidth(), jpegSize.getHeight(), ImageFormat.JPEG, BURST + 1);
             jpeg.setOnImageAvailableListener(r -> {
                 Image im = null;
                 try {
@@ -502,7 +502,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         blurred = 0;
         synchronized (framesCsv) {
             framesCsv.setLength(0);
-            framesCsv.append("idx,file,t_ns,exp_ns,iso,focus_dptr,af_dac,skew_ns,max_rate_dps,blur_px,qw,qx,qy,qz,torch\n");
+            framesCsv.append("idx,file,t_ns,exp_ns,iso,focus_dptr,af_dac,skew_ns,max_rate_dps,blur_px,qw,qx,qy,qz,torch,burst_blurs_px\n");
         }
         synchronized (gyroCsv) {
             gyroCsv.setLength(0);
@@ -532,36 +532,59 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         startAutoPreview();
     }
 
-    /** Снимок с закреплёнными настройками; вызывается в потоке камеры. */
+    // ---- серия: на каждый снимок камера делает BURST кадров подряд, сохраняется самый резкий по гироскопу
+    private static final int BURST = 3;
+    private static final class Cand {
+        long ts, exp, skew;
+        byte[] img;
+        TotalCaptureResult r;
+        double blur, rate;
+    }
+    private int burstSeq;
+    private final Map<Integer, java.util.List<Cand>> groups = new HashMap<>();
+    private final Map<Integer, Integer> groupExpected = new HashMap<>();
+    private final Map<Long, Integer> tsGroup = new HashMap<>();
+
+    /** Серия снимков с закреплёнными настройками; вызывается в потоке камеры. */
     private void shoot() {
         if (ss == null || dev == null || jpeg == null) {
             inFlight = false;
             return;
         }
         try {
+            final int g = ++burstSeq;
             CaptureRequest.Builder b = dev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
             b.addTarget(jpeg.getSurface());
             locked(b);
             b.set(CaptureRequest.JPEG_QUALITY, (byte) 95);
             b.set(CaptureRequest.JPEG_ORIENTATION, 0); // все снимки в одной ориентации матрицы — под одну калибровку
-            ss.capture(b.build(), new CameraCaptureSession.CaptureCallback() {
+            b.setTag(g);
+            CaptureRequest req = b.build();
+            java.util.List<CaptureRequest> burst = new java.util.ArrayList<>();
+            for (int i = 0; i < BURST; i++) burst.add(req);
+            synchronized (pendImg) {
+                groups.put(g, new java.util.ArrayList<>());
+                groupExpected.put(g, BURST);
+            }
+            ss.captureBurst(burst, new CameraCaptureSession.CaptureCallback() {
                 @Override
                 public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest rq, TotalCaptureResult r) {
                     Long ts = r.get(CaptureResult.SENSOR_TIMESTAMP);
                     if (ts == null) {
-                        inFlight = false;
+                        dropOne(g);
                         return;
                     }
                     synchronized (pendImg) {
                         pendRes.put(ts, r);
+                        tsGroup.put(ts, g);
                     }
                     tryPair(ts);
                 }
 
                 @Override
                 public void onCaptureFailed(CameraCaptureSession s, CaptureRequest rq, CaptureFailure f) {
-                    camError = "снимок не удался (причина " + f.getReason() + ")";
-                    inFlight = false;
+                    camError = "кадр серии не удался (причина " + f.getReason() + ")";
+                    dropOne(g);
                 }
             }, camH);
         } catch (Throwable t) {
@@ -570,41 +593,92 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         }
     }
 
-    /** Когда пришли и картинка, и описание кадра — сохраняем и считаем смаз по гироскопу. */
+    private void dropOne(int g) {
+        synchronized (pendImg) {
+            Integer e = groupExpected.get(g);
+            if (e != null) groupExpected.put(g, e - 1);
+        }
+        maybeFinish(g);
+    }
+
+    /** Когда пришли и картинка, и описание кадра — считаем смаз по гироскопу и кладём кадр в его серию. */
     private void tryPair(long ts) {
         TotalCaptureResult r;
         byte[] img;
+        Integer g;
         synchronized (pendImg) {
             if (!pendRes.containsKey(ts) || !pendImg.containsKey(ts)) return;
             r = pendRes.remove(ts);
             img = pendImg.remove(ts);
+            g = tsGroup.remove(ts);
         }
+        Cand c = new Cand();
+        c.ts = ts;
+        c.img = img;
+        c.r = r;
+        Long expL = r.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+        c.exp = expL == null ? lockedExp : expL;
+        Long skewL = r.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW);
+        c.skew = skewL == null ? 0 : skewL;
+        c.rate = maxRateBetween(ts, ts + c.skew + c.exp); // рад/с за время экспонирования всех строк
+        c.blur = c.rate * c.exp * 1e-9 * fx;
+        if (g == null) return;
+        synchronized (pendImg) {
+            java.util.List<Cand> list = groups.get(g);
+            if (list == null) return;
+            list.add(c);
+        }
+        maybeFinish(g);
+    }
+
+    private void maybeFinish(int g) {
+        java.util.List<Cand> list;
+        synchronized (pendImg) {
+            list = groups.get(g);
+            Integer e = groupExpected.get(g);
+            if (list == null || e == null || list.size() < e) return;
+            groups.remove(g);
+            groupExpected.remove(g);
+        }
+        if (list.isEmpty()) {
+            inFlight = false;
+            return;
+        }
+        Cand best = list.get(0);
+        StringBuilder all = new StringBuilder();
+        for (Cand c : list) {
+            if (c.blur < best.blur) best = c;
+            if (all.length() > 0) all.append(';');
+            all.append(String.format(Locale.US, "%.1f", c.blur));
+        }
+        finishShot(best, all.toString());
+    }
+
+    /** Сохранение лучшего кадра серии и строка в frames.csv. */
+    private void finishShot(Cand c, String burstBlurs) {
         final String path = scanPath;
         int idx = ++shots;
         String file = String.format(Locale.US, "img_%04d.jpg", idx);
-        Long expL = r.get(CaptureResult.SENSOR_EXPOSURE_TIME);
-        long exp = expL == null ? lockedExp : expL;
-        Long skewL = r.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW);
-        long skew = skewL == null ? 0 : skewL;
-        double maxRate = maxRateBetween(ts, ts + skew + exp); // рад/с за время экспонирования всех строк
-        double blurPx = maxRate * exp * 1e-9 * fx;
-        if (blurPx > BLUR_MAX_PX) blurred++;
+        TotalCaptureResult r = c.r;
+        if (c.blur > BLUR_MAX_PX) blurred++;
         String dac = CamKit.val(r, CamKit.findKey(r, "com.xiaomi.factoryinfo.afDac")).replaceAll("[\\[\\] ]", "").replace(',', ';'); // запятая сломала бы столбцы CSV
         float[] q = capQ != null ? capQ : new float[]{1, 0, 0, 0};
         synchronized (qLock) {
             qLast = q;
         }
         synchronized (framesCsv) {
-            framesCsv.append(String.format(Locale.US, "%d,%s,%d,%d,%s,%s,%s,%d,%.2f,%.2f,%.6f,%.6f,%.6f,%.6f,%d\n",
-                    idx, file, ts, exp, r.get(CaptureResult.SENSOR_SENSITIVITY), r.get(CaptureResult.LENS_FOCUS_DISTANCE),
-                    dac, skew, Math.toDegrees(maxRate), blurPx, q[0], q[1], q[2], q[3], torch ? 1 : 0));
+            framesCsv.append(String.format(Locale.US, "%d,%s,%d,%d,%s,%s,%s,%d,%.2f,%.2f,%.6f,%.6f,%.6f,%.6f,%d,%s\n",
+                    idx, file, c.ts, c.exp, r.get(CaptureResult.SENSOR_SENSITIVITY), r.get(CaptureResult.LENS_FOCUS_DISTANCE),
+                    dac, c.skew, Math.toDegrees(c.rate), c.blur, q[0], q[1], q[2], q[3], torch ? 1 : 0, burstBlurs));
         }
         inFlight = false;
+        final byte[] img = c.img;
         writer.execute(() -> save(path, file, "image/jpeg", img));
-        final boolean bad = blurPx > BLUR_MAX_PX;
+        final boolean bad = c.blur > BLUR_MAX_PX;
+        final double blur = c.blur;
         ui.post(() -> {
             preview.performHapticFeedback(bad ? HapticFeedbackConstants.REJECT : HapticFeedbackConstants.CONFIRM);
-            lastShotNote = bad ? String.format(Locale.US, "снимок %d смазан (%.1f пкс) — замрите, переснимет отсюда же", idx, blurPx) : "";
+            lastShotNote = bad ? String.format(Locale.US, "снимок %d смазан (%.1f пкс) — замрите, переснимет отсюда же", idx, blur) : "";
         });
         if (bad) {
             synchronized (qLock) {
@@ -698,7 +772,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             ang = qLast == null ? 999 : angleDeg(qn, qLast);
         }
         angleSinceLast = ang;
-        if (inFlight && System.nanoTime() - inFlightSince > 3_000_000_000L) inFlight = false;
+        if (inFlight && System.nanoTime() - inFlightSince > 6_000_000_000L) inFlight = false; // серия потерялась
         if (inFlight || ang < STEP_DEG) {
             waitingStill = false;
             return;

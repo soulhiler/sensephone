@@ -221,20 +221,37 @@ public class ProcessActivity extends Activity {
         Map<String, Uri> files = listFiles(rel);
 
         // 1. какие снимки резкие (frames.csv) и номинальная калибровка (cameras.txt)
-        List<String> keep = new ArrayList<>();
-        int dropped = 0;
+        // кадры и их смаз; берутся резкие, а если резких мало — самые резкие из остальных (до 12 пкс)
+        List<String> names = new ArrayList<>();
+        List<Double> blurs = new ArrayList<>();
         String frames = readText(files.get("frames.csv"));
         for (String line : frames.split("\n")) {
             String[] f = line.split(",");
-            if (f.length < 10 || f[0].equals("idx")) continue;
+            if (f.length < 10 || f[0].equals("idx") || !files.containsKey(f[1])) continue;
             double blur;
             try {
                 blur = Double.parseDouble(f[9]);
             } catch (NumberFormatException e) {
                 blur = 0;
             }
-            if (blur <= BLUR_MAX_PX && files.containsKey(f[1])) keep.add(f[1]);
-            else dropped++;
+            names.add(f[1]);
+            blurs.add(blur);
+        }
+        Integer[] order = new Integer[names.size()];
+        for (int i = 0; i < order.length; i++) order[i] = i;
+        java.util.Arrays.sort(order, (x, y) -> Double.compare(blurs.get(x), blurs.get(y)));
+        int sharpCount = 0;
+        for (double bl : blurs) if (bl <= BLUR_MAX_PX) sharpCount++;
+        int want = Math.max(sharpCount, Math.max(MIN_SHOTS, (int) Math.ceil(names.size() * 0.6)));
+        java.util.Set<Integer> chosen = new java.util.TreeSet<>(); // по порядку съёмки
+        for (int i = 0; i < order.length && chosen.size() < want; i++) {
+            if (blurs.get(order[i]) <= 12.0) chosen.add(order[i]);
+        }
+        List<String> keep = new ArrayList<>();
+        for (int i : chosen) keep.add(names.get(i));
+        int dropped = names.size() - keep.size();
+        if (keep.size() > sharpCount) {
+            log("Резких (смаз до " + BLUR_MAX_PX + " пкс) только " + sharpCount + " — добавляю самые резкие из остальных.");
         }
         double fx = 3356.56, cx = 2312, cy = 1736, fullW = 4624;
         String cams = files.containsKey("cameras.txt") ? readText(files.get("cameras.txt")) : "";
@@ -247,7 +264,7 @@ public class ProcessActivity extends Activity {
                 cy = Double.parseDouble(f[7]);
             }
         }
-        log("Резких снимков: " + keep.size() + ", смазанных отброшено: " + dropped);
+        log("Беру снимков: " + keep.size() + " из " + names.size() + ", отброшено самых смазанных: " + dropped);
         if (keep.size() < MIN_SHOTS) {
             log("");
             log("Мало резких снимков: " + keep.size() + ". Для расчёта нужно хотя бы " + MIN_SHOTS + ", для хорошей модели — 30–40.");
