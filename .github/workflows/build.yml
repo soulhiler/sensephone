@@ -22,8 +22,34 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
+      # Один и тот же ключ подписи от сборки к сборке: новые версии ставятся поверх старых,
+      # без удаления (иначе приложение теряет доступ к своим прежним съёмкам).
+      - name: Debug keystore from cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: scan3d-debug-keystore-v1
+
+      # Программы расчёта (OpenMVG под arm64) из релиза native-openmvg — внутрь приложения.
+      - name: Native processing binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          if gh release download native-openmvg -p openmvg-android-arm64.tar.gz -D /tmp/omvg 2>/dev/null; then
+            tar -xzf /tmp/omvg/openmvg-android-arm64.tar.gz -C app/src/main/jniLibs/arm64-v8a
+            ls -l app/src/main/jniLibs/arm64-v8a
+          else
+            echo "Релиза native-openmvg пока нет — приложение соберётся без расчёта."
+          fi
+
       - name: Build debug APK
         run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Signing certificate
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/apksigner" verify --print-certs app/build/outputs/apk/debug/app-debug.apk | grep -i "SHA-256" || true
 
       - name: Keep APK as build artifact
         uses: actions/upload-artifact@v4
