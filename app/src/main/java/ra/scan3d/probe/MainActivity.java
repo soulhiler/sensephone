@@ -75,7 +75,7 @@ import java.util.concurrent.TimeUnit;
  */
 public class MainActivity extends Activity {
 
-    private static final String VERSION = "0.8";
+    private static final String VERSION = "0.9";
     private static final int REQ_CAMERA = 1;
 
     private TextView out;

@@ -154,12 +154,12 @@ public class PointCloudActivity extends Activity {
 
         @Override
         public void onSurfaceCreated(GL10 gl, EGLConfig cfg) {
-            GLES20.glClearColor(0.08f, 0.08f, 0.1f, 1f);
+            GLES20.glClearColor(0.22f, 0.22f, 0.25f, 1f);
             GLES20.glEnable(GLES20.GL_DEPTH_TEST);
             String vs = "uniform mat4 uMvp; attribute vec3 aPos; attribute vec3 aCol; varying vec3 vCol;"
                     + "void main(){ vCol=aCol; gl_Position=uMvp*vec4(aPos,1.0);"
-                    + " gl_PointSize = (aCol.r < 0.1 && aCol.g > 0.9 && aCol.b < 0.1) ? 9.0 : 3.0; }";
-            String fs = "precision mediump float; varying vec3 vCol; void main(){ gl_FragColor=vec4(vCol,1.0); }";
+                    + " gl_PointSize = (aCol.r < 0.1 && aCol.g > 0.9 && aCol.b < 0.1) ? 16.0 : 7.0; }";
+            String fs = "precision mediump float; varying vec3 vCol; void main(){ gl_FragColor=vec4(sqrt(vCol),1.0); }";
             prog = GLES20.glCreateProgram();
             GLES20.glAttachShader(prog, shader(GLES20.GL_VERTEX_SHADER, vs));
             GLES20.glAttachShader(prog, shader(GLES20.GL_FRAGMENT_SHADER, fs));

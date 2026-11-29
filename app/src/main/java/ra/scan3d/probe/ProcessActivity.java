@@ -45,7 +45,7 @@ import java.util.concurrent.Executors;
  */
 public class ProcessActivity extends Activity {
 
-    private static final int WORK_WIDTH = 1600;   // снимки уменьшаются до этой ширины — быстрее и хватает для положений камеры
+    private static final int WORK_WIDTH = 2000;   // снимки уменьшаются до этой ширины — быстрее и хватает для положений камеры
     // смазанные по гироскопу снимки в расчёт не идут; смаз — в пикселях полного снимка 4624,
     // после уменьшения до 1600 это ~1,5 пкс — на столько особые точки ещё находятся
     private static final double BLUR_MAX_PX = 4.5;
@@ -312,11 +312,11 @@ public class ProcessActivity extends Activity {
         step("2/6 описание снимков и камеры");
         if (!run(work, "SfMInit_ImageListing", "-i", images.getPath(), "-o", m.getPath(), "-k", k, "-c", "3", "-g", "1")) return;
         step("3/6 особые точки на снимках (SIFT)");
-        if (!run(work, "ComputeFeatures", "-i", m + "/sfm_data.json", "-o", m.getPath(), "-m", "SIFT", "-p", "NORMAL")) return;
+        if (!run(work, "ComputeFeatures", "-i", m + "/sfm_data.json", "-o", m.getPath(), "-m", "SIFT", "-p", "HIGH")) return;
         step("4/6 сопоставление снимков (" + (pairMode.equals("EXHAUSTIVE") ? "все пары" : "соседние") + ")");
         if (!run(work, "PairGenerator", "-i", m + "/sfm_data.json", "-o", m + "/pairs.bin", "-m", pairMode, "-c", "30")) return;
         if (!run(work, "ComputeMatches", "-i", m + "/sfm_data.json", "-p", m + "/pairs.bin", "-o", m + "/matches.putative.bin")) return;
-        if (!run(work, "GeometricFilter", "-i", m + "/sfm_data.json", "-m", m + "/matches.putative.bin", "-g", "f", "-o", m + "/matches.f.bin")) return;
+        if (!run(work, "GeometricFilter", "-i", m + "/sfm_data.json", "-m", m + "/matches.putative.bin", "-g", "f", "-r", "1", "-o", m + "/matches.f.bin")) return;
         step("5/6 положения камеры и точки");
         if (!run(work, "SfM", "-s", "INCREMENTAL", "-i", m + "/sfm_data.json", "-m", m.getPath(), "-M", "matches.f.bin", "-o", r.getPath())) return;
         step("6/6 облако точек в цвете");
