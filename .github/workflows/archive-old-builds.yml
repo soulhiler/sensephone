@@ -4,6 +4,10 @@ name: archive-old-builds
 # Берётся каждая сборка, где менялось приложение, и последняя сборка каждой версии. Ничего не удаляется.
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/archive-old-builds.yml
+      - .github/scripts/archive_apk.sh
 
 permissions:
   contents: write
