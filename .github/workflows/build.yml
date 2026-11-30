@@ -12,6 +12,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
       - uses: actions/setup-java@v4
         with:
@@ -92,3 +94,17 @@ jobs:
             gh release create probe-latest --title "Scan3D зонд — последняя сборка" \
               --notes "Собирается автоматически при каждом изменении кода. Скачать scan3d-probe.apk и установить на телефон."
           gh release upload probe-latest scan3d-probe.apk --clobber
+
+      # Учёт версий: каждая сборка с изменениями приложения сохраняется навсегда в выпуске своей версии
+      # (v<версия>/scan3d-<версия>-<коммит>.apk). Прежние сборки не удаляются и не перезаписываются.
+      - name: Keep this build in its version release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ver=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts)
+          have=$(gh release view "v$ver" --json assets -q '.assets | length' 2>/dev/null || echo 0)
+          if git diff --name-only HEAD~1 HEAD 2>/dev/null | grep -q '^app/' || [ "$have" = "0" ]; then
+            bash .github/scripts/archive_apk.sh app/build/outputs/apk/debug/app-debug.apk "$GITHUB_SHA"
+          else
+            echo "приложение не менялось — сборка $ver уже сохранена"
+          fi

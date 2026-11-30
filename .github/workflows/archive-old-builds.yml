@@ -1,0 +1,45 @@
+name: archive-old-builds
+
+# Разовый перенос прежних сборок (из артефактов Actions, хранятся 90 дней) в постоянные выпуски версий.
+# Берётся каждая сборка, где менялось приложение, и последняя сборка каждой версии. Ничего не удаляется.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Archive previous APK builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run list --workflow build.yml -L 200 --json databaseId,headSha,conclusion,createdAt \
+            -q '[.[] | select(.conclusion=="success")] | sort_by(.createdAt) | .[] | "\(.databaseId) \(.headSha)"' > runs.txt
+          # версия каждой сборки
+          : > runs_v.txt
+          while read -r id sha; do
+            ver=$(git show "$sha:app/build.gradle.kts" 2>/dev/null | grep -oP 'versionName = "\K[^"]+' || true)
+            [ -n "$ver" ] && echo "$id $sha $ver" >> runs_v.txt
+          done < runs.txt
+          # последняя сборка каждой версии
+          awk '{last[$3]=$1} END {for (v in last) print last[v]}' runs_v.txt > last_ids.txt
+          while read -r id sha ver; do
+            touched=$(git diff --name-only "$sha^" "$sha" 2>/dev/null | grep -c '^app/' || true)
+            if [ "$touched" = "0" ] && ! grep -qx "$id" last_ids.txt; then continue; fi
+            rm -rf dl && mkdir dl
+            if gh run download "$id" -n scan3d-probe-apk -D dl 2>/dev/null; then
+              apk=$(ls dl/*.apk | head -1)
+              bash .github/scripts/archive_apk.sh "$apk" "$sha"
+            else
+              echo "артефакт сборки $id ($ver, ${sha:0:7}) недоступен"
+            fi
+          done < runs_v.txt
+          gh release list -L 50
