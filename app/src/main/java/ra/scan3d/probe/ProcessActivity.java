@@ -96,7 +96,7 @@ public class ProcessActivity extends Activity {
         root.addView(hint);
         Button bClean = new Button(this);
         bClean.setAllCaps(false);
-        bClean.setText("Убрать снимки старых съёмок из галереи");
+        bClean.setText("Навести порядок: всё в Загрузки/Scan3D, снимки — архивами");
         bClean.setOnClickListener(v -> askCleanGallery());
         root.addView(bClean);
 
@@ -468,12 +468,14 @@ public class ProcessActivity extends Activity {
     private void askCleanGallery() {
         if (busy) return;
         new AlertDialog.Builder(this)
-                .setTitle("Убрать из галереи")
-                .setMessage("Снимки старых съёмок (img_….jpg) и кадры живой модели (папка live_kf) будут сложены "
-                        + "в архивы photos.zip и live_kf.zip в тех же папках Загрузки/Scan3D, а отдельные файлы — удалены. "
-                        + "Из галереи они исчезнут. Модели, журналы и описания съёмок не трогаются; «Расчёт» читает "
-                        + "снимки из архива. Если какие-то файлы созданы прежней установкой приложения, система "
-                        + "отдельно спросит разрешение их удалить.")
+                .setTitle("Навести порядок")
+                .setMessage("1. Снимки старых съёмок (img_….jpg) и кадры живой модели (папка live_kf) — в архивы "
+                        + "photos.zip и live_kf.zip в тех же папках Загрузки/Scan3D.\n"
+                        + "2. Снимки зонда из Картинки/Scan3DProbe — в архив, отчёты зонда из Загрузки/Scan3DProbe — "
+                        + "в Загрузки/Scan3D/probe.\n"
+                        + "Отдельные файлы удаляются только после удачной записи архива или копии. Модели, журналы и "
+                        + "описания съёмок не трогаются; «Расчёт» читает снимки из архива. Если какие-то файлы созданы "
+                        + "прежней установкой приложения, система отдельно спросит разрешение их удалить.")
                 .setPositiveButton("Убрать", (d, w) -> {
                     busy = true;
                     synchronized (log) {
@@ -520,10 +522,7 @@ public class ProcessActivity extends Activity {
                 uris.computeIfAbsent(key, x -> new ArrayList<>()).add(u);
             }
         }
-        if (names.isEmpty()) {
-            log("Отдельных снимков и кадров в Загрузки/Scan3D нет — убирать нечего.");
-            return;
-        }
+        if (names.isEmpty()) log("Отдельных снимков и кадров съёмок нет.");
         List<Uri> del = new ArrayList<>();
         int packs = 0, files = 0;
         for (String key : names.keySet()) {
@@ -542,6 +541,7 @@ public class ProcessActivity extends Activity {
             files += n.size();
             del.addAll(u);
         }
+        moveOldProbe(del);
         // удалить отдельные файлы: свои — сразу, чужие (от прежней установки) — с разрешения
         List<Uri> ask = new ArrayList<>();
         int gone = 0;
@@ -573,6 +573,49 @@ public class ProcessActivity extends Activity {
             log(res == RESULT_OK ? "Оставшиеся отдельные файлы удалены." : "Удаление оставшихся файлов отменено — они в архивах и так есть.");
             loadScans();
         }
+    }
+
+    /** Зонд прежних версий: снимки из Картинки/Scan3DProbe — в архив, отчёты из Загрузки/Scan3DProbe — копией
+     *  в Загрузки/Scan3D/probe. Исходники добавляются в del только после удачной записи. */
+    private void moveOldProbe(List<Uri> del) {
+        List<String> pn = new ArrayList<>();
+        List<Uri> pu = new ArrayList<>();
+        String[] proj = {MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME};
+        try (Cursor c = getContentResolver().query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, proj,
+                MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?", new String[]{"Pictures/Scan3DProbe%"},
+                MediaStore.MediaColumns.DISPLAY_NAME)) {
+            while (c != null && c.moveToNext()) {
+                pn.add(c.getString(1));
+                pu.add(ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, c.getLong(0)));
+            }
+        } catch (Throwable t) {
+            log("снимки зонда не прочитались: " + t);
+        }
+        if (!pn.isEmpty()) {
+            String zn = "old_probe_pictures_" + MainActivity.stamp() + ".zip";
+            log("зонд: снимков " + pn.size() + " → " + zn + "…");
+            if (zipUris(MainActivity.DIR_PROBE + "/", zn, pn, pu, true)) del.addAll(pu);
+        }
+        int moved = 0;
+        try (Cursor c = getContentResolver().query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, proj,
+                MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?", new String[]{"Download/Scan3DProbe%"}, null)) {
+            while (c != null && c.moveToNext()) {
+                String n = c.getString(1);
+                Uri u = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, c.getLong(0));
+                try (InputStream in = getContentResolver().openInputStream(u)) {
+                    if (in == null) continue;
+                    if (!saveBytes(MainActivity.DIR_PROBE + "/", n, readAll(in))) continue;
+                    del.add(u);
+                    moved++;
+                } catch (Throwable t) {
+                    log("отчёт " + n + " не перенесён: " + t);
+                }
+            }
+        } catch (Throwable t) {
+            log("отчёты зонда не прочитались: " + t);
+        }
+        if (moved > 0) log("зонд: отчётов перенесено " + moved);
+        if (pn.isEmpty() && moved == 0) log("Старых файлов зонда нет.");
     }
 
     /** Файлы из Загрузок — одним zip туда же. false — архив не записан (тогда ничего не удаляем). */
@@ -665,7 +708,7 @@ public class ProcessActivity extends Activity {
         }
     }
 
-    private void saveBytes(String rel, String name, byte[] data) {
+    private boolean saveBytes(String rel, String name, byte[] data) {
         try {
             ContentValues v = new ContentValues();
             v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
@@ -677,8 +720,10 @@ public class ProcessActivity extends Activity {
                 if (os == null) throw new java.io.IOException("нет потока записи");
                 os.write(data);
             }
+            return true;
         } catch (Throwable t) {
             log("не сохранён " + name + ": " + t);
+            return false;
         }
     }
 

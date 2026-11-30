@@ -40,7 +40,12 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.lang.reflect.Array;
@@ -61,21 +66,30 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.zip.Deflater;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 /**
  * Зонд камеры и датчиков для 3D-сканирования.
  * Что делает:
  *  1) находит все камеры, включая скрытые от обычного списка (перебор номеров 0..63);
  *  2) выписывает все их характеристики, включая калибровку объектива и взаимное положение камер;
- *  3) пробует открыть каждую камеру напрямую и снять кадр (кадры сохраняются в Галерею);
+ *  3) пробует открыть каждую камеру напрямую и снять кадр (кадры — в архив снимков прогона);
  *  4) меряет реальную частоту гироскопа и акселерометра и проверяет, общие ли часы у камеры и датчиков;
  *  5) выписывает системные настройки, где упоминается камера;
  *  6) отдельной кнопкой проверяет ступени яркости фонарика.
- * Отчёт сохраняется в Загрузки/Scan3DProbe и отправляется кнопкой «Поделиться».
+ * Отчёт и архив снимков прогона сохраняются в Загрузки/Scan3D/probe (всё приложение хранит в Загрузки/Scan3D);
+ * отчёт отправляется кнопкой «Поделиться».
  */
 public class MainActivity extends Activity {
 
     private static final String VERSION = "0.13";
+    /** Всё, что сохраняет приложение, — в Загрузки/Scan3D; зонд — в своей подпапке. */
+    static final String DIR_PROBE = "Download/Scan3D/probe";
+    // снимки прогона копятся в папке приложения и в конце ложатся одним архивом рядом с отчётом
+    private volatile String runStamp;
+    private volatile File picDir;
     private static final int REQ_CAMERA = 1;
 
     private TextView out;
@@ -218,6 +232,7 @@ public class MainActivity extends Activity {
             uiPending.setLength(0);
         }
         reportUri = null;
+        newRun();
         runOnUiThread(() -> out.setText(""));
     }
 
@@ -307,17 +322,67 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Новый файл в Pictures/Scan3DProbe; поток закрывает вызывающий. */
+    private void newRun() {
+        runStamp = stamp();
+        File d = new File(getFilesDir(), "probe_pics/" + runStamp);
+        //noinspection ResultOfMethodCallIgnored
+        d.mkdirs();
+        picDir = d;
+    }
+
+    /** Новый снимок прогона (в папке приложения; в конце прогона — в архив); поток закрывает вызывающий. */
     OutputStream openPicture(String name, String mime) throws java.io.IOException {
-        ContentValues cv = new ContentValues();
-        cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
-        cv.put(MediaStore.MediaColumns.MIME_TYPE, mime);
-        cv.put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/Scan3DProbe");
-        Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
-        if (uri == null) throw new java.io.IOException("Галерея не приняла файл " + name);
-        OutputStream os = getContentResolver().openOutputStream(uri);
-        if (os == null) throw new java.io.IOException("нет потока записи для " + name);
-        return os;
+        if (picDir == null) newRun();
+        return new FileOutputStream(new File(picDir, name));
+    }
+
+    /** Снимки прогона — одним архивом в Загрузки/Scan3D/probe (отдельные картинки засоряли бы галерею). */
+    private void packPictures() {
+        File d = picDir;
+        picDir = null;
+        if (d == null) return;
+        File[] fs = d.listFiles();
+        if (fs == null || fs.length == 0) {
+            deleteTree(d);
+            return;
+        }
+        Arrays.sort(fs);
+        String name = "scan3d_probe_" + runStamp + "_pictures.zip";
+        try {
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+            cv.put(MediaStore.MediaColumns.MIME_TYPE, "application/zip");
+            cv.put(MediaStore.MediaColumns.RELATIVE_PATH, DIR_PROBE);
+            Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+            if (uri == null) throw new java.io.IOException("Загрузки не приняли архив");
+            try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                if (os == null) throw new java.io.IOException("нет потока записи");
+                ZipOutputStream z = new ZipOutputStream(new BufferedOutputStream(os, 1 << 16));
+                z.setLevel(Deflater.BEST_SPEED);
+                byte[] buf = new byte[1 << 16];
+                for (File f : fs) {
+                    z.putNextEntry(new ZipEntry(f.getName()));
+                    try (InputStream in = new FileInputStream(f)) {
+                        int r;
+                        while ((r = in.read(buf)) > 0) z.write(buf, 0, r);
+                    }
+                    z.closeEntry();
+                }
+                z.finish();
+                z.flush();
+            }
+            log("Снимки прогона (" + fs.length + "): Загрузки/Scan3D/probe/" + name);
+            deleteTree(d);
+        } catch (Throwable t) {
+            log("Архив снимков не записан: " + t + " — снимки остались в папке приложения");
+        }
+    }
+
+    private static void deleteTree(File f) {
+        File[] kids = f.listFiles();
+        if (kids != null) for (File k : kids) deleteTree(k);
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
     }
 
     boolean savePicture(String name, String mime, byte[] data) {
@@ -788,7 +853,7 @@ public class MainActivity extends Activity {
             } else {
                 String file = "cam" + id + (minZoom ? "_minzoom" : "") + "_" + stamp() + ".jpg";
                 boolean ok = saveJpeg(file, jpegBytes[0]);
-                log(tag + "СНИМОК " + (jpegBytes[0].length / 1024) + " КБ " + (ok ? "сохранён в Галерею: Pictures/Scan3DProbe/" + file : "не сохранён"));
+                log(tag + "СНИМОК " + (jpegBytes[0].length / 1024) + " КБ " + (ok ? "сохранён (в архив снимков прогона): " + file : "не сохранён"));
             }
             if (stillRes[0] != null) {
                 Long ts = stillRes[0].get(CaptureResult.SENSOR_TIMESTAMP);
@@ -1045,28 +1110,14 @@ public class MainActivity extends Activity {
     }
 
     private boolean saveJpeg(String name, byte[] data) {
-        try {
-            ContentValues cv = new ContentValues();
-            cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
-            cv.put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg");
-            cv.put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/Scan3DProbe");
-            Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
-            if (uri == null) return false;
-            try (OutputStream os = getContentResolver().openOutputStream(uri)) {
-                if (os == null) return false;
-                os.write(data);
-            }
-            return true;
-        } catch (Throwable t) {
-            log("ошибка сохранения снимка: " + t);
-            return false;
-        }
+        return savePicture(name, "image/jpeg", data);
     }
 
     private volatile Uri reportUri;
 
     /** Один файл на прогон: первый вызов создаёт, следующие перезаписывают. announce — сообщить на экране. */
     void saveReport(boolean announce) {
+        if (announce) packPictures(); // конец прогона — снимки одним архивом рядом с отчётом
         try {
             String text;
             synchronized (report) {
@@ -1075,9 +1126,9 @@ public class MainActivity extends Activity {
             Uri uri = reportUri;
             if (uri == null) {
                 ContentValues cv = new ContentValues();
-                cv.put(MediaStore.MediaColumns.DISPLAY_NAME, "scan3d_probe_" + stamp() + ".txt");
+                cv.put(MediaStore.MediaColumns.DISPLAY_NAME, "scan3d_probe_" + (runStamp != null ? runStamp : stamp()) + ".txt");
                 cv.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
-                cv.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/Scan3DProbe");
+                cv.put(MediaStore.MediaColumns.RELATIVE_PATH, DIR_PROBE);
                 uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
                 if (uri == null) {
                     log("Загрузки не приняли файл отчёта");
@@ -1089,7 +1140,7 @@ public class MainActivity extends Activity {
                 if (os != null) os.write(text.getBytes(StandardCharsets.UTF_8));
             }
             lastReportUri = uri;
-            if (announce) log("Отчёт сохранён: Загрузки/Scan3DProbe. Кнопка «Поделиться» отправит его файлом.");
+            if (announce) log("Отчёт сохранён: Загрузки/Scan3D/probe. Кнопка «Поделиться» отправит его файлом.");
         } catch (Throwable t) {
             log("ошибка сохранения отчёта: " + t);
         }

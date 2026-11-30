@@ -421,7 +421,7 @@ final class Probe3 {
                 DngCreator dng = new DngCreator(cc, res[0]);
                 dng.writeImage(os, rawImg[0]);
                 dng.close();
-                a.log(tag + "RAW " + rsz + " сохранён: Pictures/Scan3DProbe/" + name);
+                a.log(tag + "RAW " + rsz + " сохранён (в архив снимков прогона): " + name);
             } catch (Throwable t) {
                 a.log(tag + "DNG не записан: " + t);
             }
