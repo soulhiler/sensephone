@@ -73,6 +73,9 @@ public class CaptureActivity extends Activity implements SensorEventListener {
     private static final int ISO_MAX = 3200;              // выше — слишком шумно
     // допустимый смаз на полном снимке 4624 пкс; при расчёте снимки уменьшаются до 1600 — там это ~1,4 пкс
     private static final double BLUR_MAX_PX = 4.0;
+    // Снимок-якорь считается по копии в 4 раза меньше: 8 пкс смаза на полном снимке там — 2 пкс, точкам не мешает.
+    // Поэтому при живой модели допуск мягче, и снимок получается без полной остановки.
+    private static final double BLUR_ANCHOR_PX = 8.0;
     private static final long STILL_WINDOW_NS = 120_000_000L; // сколько телефон должен быть спокоен перед снимком
     private static final String CAM = "0";
     private static final int REQ_CAMERA = 1;
@@ -647,7 +650,8 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             dir.mkdirs();
             double focusM = lockedFocus > 0.05f ? 1.0 / lockedFocus : 0;
             final double fr = focalRatio(); // фокусное, уточнённое по снимкам прошлых съёмок
-            final boolean withAnchors = photosOn;
+            // Любой резкий снимок в живой съёмке — якорь: и сделанный сам («Фото: да»), и кнопкой «Снимок».
+            final boolean withAnchors = true;
             LiveFusion lfn = new LiveFusion(yuvSize.getWidth(), yuvSize.getHeight(), yfx * fr, yfy * fr, ycx, ycy, focusM, lockedExp,
                     sensorOrient, dir.getAbsolutePath(), withAnchors);
             float[] q;
@@ -880,7 +884,8 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         inFlight = false;
         final byte[] img = c.img;
         writer.execute(() -> save(path, file, "image/jpeg", img));
-        if (c.blur <= BLUR_MAX_PX) { // только резкие
+        final double lim = anchorsThisScan ? BLUR_ANCHOR_PX : BLUR_MAX_PX;
+        if (c.blur <= lim) { // только резкие
             if (!LiveFusion.available) {
                 live.addImage(file, img); // запасное облако
             } else if (anchorsThisScan) {
@@ -891,11 +896,12 @@ public class CaptureActivity extends Activity implements SensorEventListener {
                 }
             }
         }
-        final boolean bad = c.blur > BLUR_MAX_PX;
+        final boolean bad = c.blur > lim;
         final double blur = c.blur;
         ui.post(() -> {
             preview.performHapticFeedback(bad ? HapticFeedbackConstants.REJECT : HapticFeedbackConstants.CONFIRM);
-            lastShotNote = bad ? String.format(Locale.US, "снимок %d смазан (%.1f пкс) — замрите, переснимет отсюда же", idx, blur) : "";
+            lastShotNote = bad ? String.format(Locale.US, "снимок %d смазан (%.1f пкс) — %s", idx, blur,
+                    photosOn ? "замрите, переснимет отсюда же" : "замрите и нажмите «Снимок» ещё раз") : "";
         });
         if (bad) {
             synchronized (qLock) {
@@ -997,7 +1003,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             return;
         }
         // поворота достаточно — ждём, пока телефон замрёт настолько, чтобы смаз был меньше допуска
-        double limit = BLUR_MAX_PX / (lockedExp * 1e-9 * fx); // рад/с
+        double limit = (lf != null ? BLUR_ANCHOR_PX : BLUR_MAX_PX) / (lockedExp * 1e-9 * fx); // рад/с
         boolean still = maxRateBetween(t - STILL_WINDOW_NS, t) < limit;
         waitingStill = !still;
         if (still && camH != null) {
@@ -1062,9 +1068,10 @@ public class CaptureActivity extends Activity implements SensorEventListener {
                             + "4. Касание окна — облёт модели пальцем. «Стоп» — модель сохраняется.\n"
                             + "Кнопка «Цвет»/«Изучено»: красное — смотрели мало, зелёное — достаточно. "
                             + "Чем дольше и ближе смотрите на место, тем точнее там форма и цвет.\n"
-                            + (photosOn ? "5. «Фото: да» — вдобавок снимки-якоря (замирать на миг): по ним телефон "
-                            + "поправляет ошибку слежения, накопленную за круг, и уточняет фокусное для следующих съёмок.\n"
-                            : "5. «Фото: нет» — только живая модель; нажмите, чтобы добавить снимки-якоря.\n"));
+                            + "5. Снимки-якоря: по ним телефон поправляет ошибку слежения, накопленную за круг, и уточняет "
+                            + "фокусное для следующих съёмок. Кнопка «Снимок» — якорь вручную"
+                            + (photosOn ? "; «Фото: да» — сам каждые 10° (на миг замедлиться).\n"
+                            : "; «Фото: да» — пусть снимает сам каждые 10°.\n"));
                     if (!liveSaved.isEmpty()) s.append('\n').append(liveSaved).append('\n');
                 } else {
                     s.append("\nКАК СНИМАТЬ\n"
@@ -1077,8 +1084,8 @@ public class CaptureActivity extends Activity implements SensorEventListener {
                 }
             } else if (lf != null) {
                 liveStatus(s);
-                if (photosOn) {
-                    s.append(String.format(Locale.US, "\nснимков %d (смазанных %d)", shots, blurred));
+                if (photosOn || shots > 0) {
+                    s.append(String.format(Locale.US, "\nснимков-якорей %d", shots));
                     if (inFlight) s.append(" — снимаю…");
                     else if (waitingStill) s.append(" — ✋ замрите для снимка");
                     s.append('\n');
