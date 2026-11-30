@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -28,6 +29,7 @@ struct Config {
     int volN = 128;           // ячеек объёма по стороне
     int threads = 4;
     bool saveKF = true;
+    bool anchors = false;     // будут снимки-якоря: хранить вплавленные карты, чтобы вплавить их заново
 };
 
 struct Status {
@@ -39,6 +41,8 @@ struct Status {
     double focusM = 0, volSide = 0;
     int axis = -1, dropped = 0, frames = 0, lostFrames = 0;
     double initParallax = 0;
+    int anchors = 0;          // снимков-якорей, по которым поправлен дрейф
+    double anchorFixMm = 0;   // наибольшая поправка положения по якорям, мм
 };
 
 class Engine {
@@ -57,6 +61,10 @@ public:
     void upWorld(double out[3]);
     void mapPointsCopy(std::vector<float>& xyzrgb);
     std::string finish();                            // дождаться построения, сохранить файлы, вернуть итог
+    // Снимки-якоря: момент снимка (по часам гироскопа) — программа запоминает своё положение в этот момент;
+    // позже расчёт по снимкам (OpenMVG) даёт их положения без дрейфа — по ним поправляется вся модель.
+    void anchorPhoto(int id, int64_t t);
+    void setAnchorPoses(const std::vector<int>& ids, const std::vector<double>& Rcw9, const std::vector<double>& C3);
 
 private:
     struct FrameData {
@@ -144,6 +152,44 @@ private:
     void relocalize(FrameData& f, const Pyr& pyr);
     void makeKeyframe(FrameData& f, const Pyr& pyr);
     void localBA();
+    // якоря
+    struct Anchor {
+        int64_t t = 0;
+        bool trkOk = false, sfmOk = false;
+        Pose trk;        // положение по слежению в момент снимка
+        M3 Rsfm;         // по расчёту снимков: мир → камера
+        V3 Csfm;         // центр камеры
+    };
+    std::mutex am_;
+    std::vector<std::pair<int, int64_t>> anchorReq_;
+    std::map<int, Anchor> anchors_;
+    bool anchorsDirty_ = false;
+    void resolveAnchors();                 // поток слежения: положение по траектории в момент снимка
+    bool poseAt(int64_t t, Pose& P) const; // по траектории, с переходом между кадрами
+    Sim3 driftAt(int64_t t) const;         // проверочный искусственный дрейф
+    struct FusedKF {                       // что вплавлено — чтобы вплавить заново с поправленными положениями
+        int64_t t = 0;
+        Pose P;
+        Cam K;
+        int w = 0, h = 0;
+        std::vector<uint16_t> d;           // глубина, 0,1 мм (в масштабе слежения)
+        std::vector<uint8_t> wt;           // вес ×100
+        std::shared_ptr<std::vector<uint8_t>> rgb;  // цвет того же размера
+        Sim3 F;                            // с какой поправкой вплавлено сейчас (слежение → модель)
+    };
+    std::vector<FusedKF> fused_;
+    size_t fusedBytes_ = 0;
+    bool refuseOff_ = false;               // памяти на хранение карт не хватило — якоря больше не применяются
+    // Расхождение «модель по якорям» против «модель как построена» у каждого якоря, разложенное около центра
+    // объёма (поворот, масштаб, сдвиг центра) — его сглаживаем по времени и прикладываем ко всем картам.
+    struct AnchorDelta { int64_t t; V3 lr; double ls; V3 tau; double w; };
+    std::vector<AnchorDelta> deltas_;
+    bool anchorMode_ = false;
+    Sim3 deltaAt(int64_t t) const;
+    bool fusedAt(int64_t t, Sim3& F) const;  // поправка вплавленных карт около момента t
+    bool rebuildAnchors();                 // поток построения: поправки по якорям
+    void refuse();                         // вплавить всё заново с поправками
+    mutable std::vector<std::pair<int64_t, Sim3>> driftTraj_; // накопленный искусственный дрейф по траектории
     double driftTest_ = 0;           // для проверки на компьютере: искусственный дрейф (LF_DRIFT)
     void dispatchDepth(int kfIndex);
     double medianDepthNow();

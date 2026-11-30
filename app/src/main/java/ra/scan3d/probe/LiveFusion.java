@@ -28,7 +28,8 @@ final class LiveFusion {
 
     static final int ST_STATE = 0, ST_FPS = 1, ST_TRACKS = 2, ST_MAPTRACKS = 3, ST_MAPPOINTS = 4, ST_KFS = 5, ST_DEPTHS = 6,
             ST_VERTS = 7, ST_TRIS = 8, ST_MS_TRACK = 9, ST_MS_DEPTH = 10, ST_MS_FUSE = 11, ST_MS_MESH = 12, ST_MESHVER = 13,
-            ST_FOCUS = 14, ST_VOLSIDE = 15, ST_AXIS = 16, ST_DROPPED = 17, ST_FRAMES = 18, ST_LOST = 19, ST_INITPAR = 20;
+            ST_FOCUS = 14, ST_VOLSIDE = 15, ST_AXIS = 16, ST_DROPPED = 17, ST_FRAMES = 18, ST_LOST = 19, ST_INITPAR = 20,
+            ST_ANCHORS = 21, ST_ANCHOR_FIX = 22;
 
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
     private long h;
@@ -36,8 +37,9 @@ final class LiveFusion {
     final double fx, fy, cx, cy;
     final String dir;
 
+    /** anchors — будут снимки-якоря: модель хранит свои карты глубины, чтобы по снимкам поправить и вплавить их заново. */
     LiveFusion(int w, int hh, double fx, double fy, double cx, double cy, double focusM, double expNs, int orientation,
-               String dir) {
+               String dir, boolean anchors) {
         this.width = w;
         this.height = hh;
         this.fx = fx;
@@ -47,7 +49,7 @@ final class LiveFusion {
         this.orientation = orientation;
         this.dir = dir;
         int threads = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
-        h = nCreate(w, hh, fx, fy, cx, cy, focusM, expNs, orientation, dir, 128, threads);
+        h = nCreate(w, hh, fx, fy, cx, cy, focusM, expNs, orientation, dir, 128, threads, anchors);
     }
 
     void gyro(long t, float x, float y, float z) {
@@ -86,6 +88,26 @@ final class LiveFusion {
         lock.readLock().lock();
         try {
             return h == 0 ? null : nStatus(h);
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    /** Сделан снимок-якорь номер id; t — середина его выдержки по тем же часам, что кадры. */
+    void anchorPhoto(int id, long t) {
+        lock.readLock().lock();
+        try {
+            if (h != 0) nAnchorPhoto(h, id, t);
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    /** Положения снимков по их общему расчёту: на номер — 9 чисел поворота (мир → камера) и 3 числа центра камеры. */
+    void setAnchors(int[] ids, double[] r9, double[] c3) {
+        lock.readLock().lock();
+        try {
+            if (h != 0) nSetAnchors(h, ids, r9, c3);
         } finally {
             lock.readLock().unlock();
         }
@@ -151,7 +173,9 @@ final class LiveFusion {
     }
 
     private static native long nCreate(int w, int h, double fx, double fy, double cx, double cy, double focusM,
-                                       double expNs, int orient, String dir, int volN, int threads);
+                                       double expNs, int orient, String dir, int volN, int threads, boolean anchors);
+    private static native void nAnchorPhoto(long h, int id, long t);
+    private static native void nSetAnchors(long h, int[] ids, double[] r9, double[] c3);
     private static native void nGyro(long h, long t, float x, float y, float z);
     private static native void nSetUp(long h, double x, double y, double z);
     private static native boolean nFrame(long h, long t, java.nio.ByteBuffer y, int ys, java.nio.ByteBuffer u,

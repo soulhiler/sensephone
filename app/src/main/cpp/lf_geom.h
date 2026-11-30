@@ -61,3 +61,10 @@ BAResult bundleAdjust(const Cam& K, std::vector<Pose>& poses, const std::vector<
                       const std::vector<BAObs>& obs, const std::vector<BARot>& rots, int iters, double huberPx);
 
 } // namespace lf
+
+namespace lf {
+// Подобие по парам точек: dst ≈ s·R·src + t (метод Хорна с кватернионом). Нужно ≥ 3 точек не на одной прямой.
+bool fitSim3(const std::vector<V3>& src, const std::vector<V3>& dst, Sim3& out);
+// Плавный переход между двумя подобиями (a при α=0, b при α=1)
+Sim3 lerpSim3(const Sim3& a, const Sim3& b, double alpha);
+} // namespace lf

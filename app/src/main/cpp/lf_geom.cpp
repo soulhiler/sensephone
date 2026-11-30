@@ -469,3 +469,51 @@ BAResult bundleAdjust(const Cam& K, std::vector<Pose>& poses, const std::vector<
 }
 
 } // namespace lf
+
+namespace lf {
+
+bool fitSim3(const std::vector<V3>& src, const std::vector<V3>& dst, Sim3& out) {
+    const size_t n = src.size();
+    if (n < 3 || dst.size() != n) return false;
+    V3 ms, md;
+    for (size_t i = 0; i < n; i++) { ms += src[i]; md += dst[i]; }
+    ms = ms / (double)n;
+    md = md / (double)n;
+    double S[3][3] = {{0}}, ss = 0;
+    for (size_t i = 0; i < n; i++) {
+        V3 a = src[i] - ms, b = dst[i] - md;
+        double av[3] = {a.x, a.y, a.z}, bv[3] = {b.x, b.y, b.z};
+        for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) S[r][c] += av[r] * bv[c];
+        ss += dot(a, a);
+    }
+    if (ss < 1e-18) return false;
+    double N[16] = {S[0][0] + S[1][1] + S[2][2], S[1][2] - S[2][1], S[2][0] - S[0][2], S[0][1] - S[1][0],
+                    S[1][2] - S[2][1], S[0][0] - S[1][1] - S[2][2], S[0][1] + S[1][0], S[2][0] + S[0][2],
+                    S[2][0] - S[0][2], S[0][1] + S[1][0], -S[0][0] + S[1][1] - S[2][2], S[1][2] + S[2][1],
+                    S[0][1] - S[1][0], S[2][0] + S[0][2], S[1][2] + S[2][1], -S[0][0] - S[1][1] + S[2][2]};
+    double w[4], V[16];
+    jacobiEigen(4, N, w, V);
+    double qw = V[3], qx = V[7], qy = V[11], qz = V[15]; // наибольшее собственное число — последнее
+    double qn = std::sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
+    qw /= qn; qx /= qn; qy /= qn; qz /= qn;
+    M3 R = M3::rows(1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qw * qz), 2 * (qx * qz + qw * qy),
+                    2 * (qx * qy + qw * qz), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qw * qx),
+                    2 * (qx * qz - qw * qy), 2 * (qy * qz + qw * qx), 1 - 2 * (qx * qx + qy * qy));
+    double num = 0;
+    for (size_t i = 0; i < n; i++) num += dot(dst[i] - md, R * (src[i] - ms));
+    out.R = R;
+    out.s = num / ss;
+    if (out.s <= 0) return false;
+    out.t = md - R * ms * out.s;
+    return true;
+}
+
+Sim3 lerpSim3(const Sim3& a, const Sim3& b, double al) {
+    Sim3 o;
+    o.R = orthonormalize(a.R * expSO3(logSO3(a.R.t() * b.R) * al));
+    o.s = std::exp((1 - al) * std::log(a.s) + al * std::log(b.s));
+    o.t = a.t * (1 - al) + b.t * al;
+    return o;
+}
+
+} // namespace lf

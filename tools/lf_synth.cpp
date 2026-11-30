@@ -128,10 +128,11 @@ int main(int argc, char** argv) {
     cfg.w = W; cfg.h = Hh; cfg.fx = fx; cfg.fy = fx; cfg.cx = cx; cfg.cy = cy;
     cfg.focusM = tf * (1 + focusErr);
     cfg.sensorOrientation = 90;
-    cfg.workDir = "/tmp/lf_test";
+    cfg.workDir = std::getenv("LF_DIR") ? std::getenv("LF_DIR") : "/tmp/lf_test";
     cfg.sync = !(argc > 3 && std::string(argv[3]) == "async");
     cfg.threads = 4;
-    std::system("rm -rf /tmp/lf_test");
+    std::system(("rm -rf " + cfg.workDir).c_str());
+    cfg.anchors = std::getenv("LF_ANCHORS") != nullptr;
     Engine eng(cfg);
     M3 Rcw0 = R0.t();
     V3 up_d = Pcd.t() * (Rcw0 * V3(0, 1, 0));
@@ -155,6 +156,29 @@ int main(int argc, char** argv) {
     };
     std::vector<uint8_t> Y(W * Hh), U(W * Hh / 4), Vv(W * Hh / 4);
     int meshKnown = 0;
+    // снимки-якоря: раз в секунду «снимок», раз в 4 с — «расчёт по снимкам» (правда в чужой системе + шум)
+    const bool useAnchors = std::getenv("LF_ANCHORS") != nullptr;
+    Sim3 Ssf;
+    Ssf.s = 2.3;
+    Ssf.R = expSO3(V3(0.4, -0.2, 0.9));
+    Ssf.t = V3(1, 2, 3);
+    std::vector<std::pair<int, double>> shotsT;
+    Rng anoise(11);
+    auto sendAnchors = [&]() {
+        std::vector<int> ids;
+        std::vector<double> R9, C3;
+        for (auto& st : shotsT) {
+            V3 C;
+            M3 Rwc;
+            tj.at(st.second, C, Rwc);
+            M3 Rcw = expSO3(V3(anoise.uni() - 0.5, anoise.uni() - 0.5, anoise.uni() - 0.5) * 0.0035) * Rwc.t() * Ssf.R.t();
+            V3 Cs = Ssf.apply(C) + V3(anoise.uni() - 0.5, anoise.uni() - 0.5, anoise.uni() - 0.5) * (0.001 * Ssf.s);
+            ids.push_back(st.first);
+            for (int q = 0; q < 9; q++) R9.push_back(Rcw.m[q]);
+            C3.push_back(Cs.x); C3.push_back(Cs.y); C3.push_back(Cs.z);
+        }
+        eng.setAnchorPoses(ids, R9, C3);
+    };
     std::vector<std::pair<double, std::vector<V3>>> snaps;
     Rng noise(7);
     const double noiseAmp = std::getenv("LF_NOISE") ? atof(std::getenv("LF_NOISE")) : 3.0;
@@ -204,6 +228,12 @@ int main(int argc, char** argv) {
         auto a = std::chrono::steady_clock::now();
         eng.frame((int64_t)(t * 1e9), Y.data(), W, U.data(), Vv.data(), W / 2, 1);
         msSum += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
+        if (useAnchors && k % 30 == 15) {
+            int id = (int)shotsT.size() + 1;
+            shotsT.emplace_back(id, t);
+            eng.anchorPhoto(id, (int64_t)(t * 1e9));
+        }
+        if (useAnchors && k % 120 == 119 && shotsT.size() >= 3) sendAnchors();
         if (k % 60 == 59) {
             std::vector<float> mv;
             std::vector<uint32_t> mf;
@@ -219,11 +249,12 @@ int main(int argc, char** argv) {
                         s.mapTracks, s.kfs, s.depthMaps, s.verts);
         }
     }
+    if (useAnchors && shotsT.size() >= 3) sendAnchors();
     std::string sum = eng.finish();
     std::printf("ИТОГ: %s\nсреднее время на кадр (вместе с глубиной, 1 поток вызова): %.1f мс\n", sum.c_str(), msSum / nf);
 
     // траектория: сравнить центры камер в системе первой камеры
-    FILE* fp = std::fopen("/tmp/lf_test/trajectory.csv", "r");
+    FILE* fp = std::fopen((cfg.workDir + "/trajectory.csv").c_str(), "r");
     char line[1024];
     std::fgets(line, sizeof line, fp);
     double se = 0, scaleNum = 0, scaleDen = 0;
@@ -255,15 +286,54 @@ int main(int argc, char** argv) {
     std::printf("траектория: положений %d, ошибка %.1f мм (после подгонки масштаба ×%.3f — %.1f мм)\n", n,
                 n ? 1000 * std::sqrt(se / n) : -1.0, sbest, n ? 1000 * std::sqrt(se2 / n) : -1.0);
 
+    // Форма независимо от системы координат: совместить модель с правдой по поверхностям (подобие, 12 шагов
+    // «ближайшая точка на шаре/кубе/полу»), затем медиана отклонения и масштаб совмещения.
+    const M3 Rwc0 = Rcw0.t();
+    auto closestGT = [&](const V3& p, V3& q) -> double {
+        double best = 1e9;
+        V3 d = p - sc.S;
+        double ds = norm(d);
+        if (ds > 1e-9) { V3 c = sc.S + d * (sc.r / ds); double e = norm(p - c); if (e < best) { best = e; q = c; } }
+        V3 g(p.x, sc.ground, p.z);
+        { double e = norm(p - g); if (e < best) { best = e; q = g; } }
+        V3 lo = sc.Bc - V3(sc.bh, sc.bh, sc.bh), hi = sc.Bc + V3(sc.bh, sc.bh, sc.bh);
+        V3 c(std::max(lo.x, std::min(hi.x, p.x)), std::max(lo.y, std::min(hi.y, p.y)), std::max(lo.z, std::min(hi.z, p.z)));
+        if (norm(c - p) < 1e-12) { // внутри — на ближайшую грань
+            double dd[6] = {p.x - lo.x, hi.x - p.x, p.y - lo.y, hi.y - p.y, p.z - lo.z, hi.z - p.z};
+            int k = (int)(std::min_element(dd, dd + 6) - dd);
+            if (k == 0) c.x = lo.x; else if (k == 1) c.x = hi.x; else if (k == 2) c.y = lo.y; else if (k == 3) c.y = hi.y; else if (k == 4) c.z = lo.z; else c.z = hi.z;
+        }
+        { double e = norm(p - c); if (e < best) { best = e; q = c; } }
+        return best;
+    };
+    auto shapeErr = [&](const std::vector<V3>& vc0, double& med, double& scale) {
+        std::vector<V3> P;
+        for (size_t i = 0; i < vc0.size(); i += std::max<size_t>(1, vc0.size() / 6000)) P.push_back(Rwc0 * vc0[i] + C0);
+        Sim3 T;
+        for (int it = 0; it < 12; it++) {
+            std::vector<V3> a, b;
+            for (const V3& p : P) { V3 q, tp = T.apply(p); if (closestGT(tp, q) < 0.03) { a.push_back(tp); b.push_back(q); } }
+            Sim3 d;
+            if (!fitSim3(a, b, d)) break;
+            T.R = d.R * T.R; T.t = d.R * T.t * d.s + d.t; T.s *= d.s;
+        }
+        std::vector<double> e;
+        for (const V3& p : P) { V3 q; double v = closestGT(T.apply(p), q); if (v < 0.03) e.push_back(v); }
+        med = e.empty() ? -1 : medianOf(e);
+        scale = T.s;
+    };
     // модель во времени — после подгонки масштаба (видна форма, а не общий масштаб от фокуса)
     for (auto& sn : snaps) {
         double es, eg;
         int ns, ng;
         medErr(sn.second, sbest, es, eg, ns, ng);
-        std::printf("  модель на %4.1f с: шар %.2f мм (%d вершин), пол %.2f мм (%d вершин)\n", sn.first, es * 1000, ns, eg * 1000, ng);
+        double sm, sca;
+        shapeErr(sn.second, sm, sca);
+        std::printf("  модель на %4.1f с: форма %.2f мм (масштаб ×%.3f) | шар %.2f мм, пол %.2f мм в исходной системе\n", sn.first,
+                    sm * 1000, sca, es * 1000, eg * 1000);
     }
     // сетка: расстояние вершин до поверхности шара и пола
-    FILE* mp = std::fopen("/tmp/lf_test/live_model.ply", "rb");
+    FILE* mp = std::fopen((cfg.workDir + "/live_model.ply").c_str(), "rb");
     if (!mp) { std::printf("сетки нет\n"); return 1; }
     int nv = 0, nfc = 0;
     while (std::fgets(line, sizeof line, mp)) {

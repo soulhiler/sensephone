@@ -11,7 +11,8 @@ extern "C" {
 
 JNIEXPORT jlong JNICALL Java_ra_scan3d_probe_LiveFusion_nCreate(JNIEnv* env, jclass, jint w, jint h, jdouble fx, jdouble fy,
                                                                  jdouble cx, jdouble cy, jdouble focusM, jdouble expNs,
-                                                                 jint orient, jstring dir, jint volN, jint threads) {
+                                                                 jint orient, jstring dir, jint volN, jint threads,
+                                                                 jboolean anchors) {
     lf::Config c;
     c.w = w; c.h = h; c.fx = fx; c.fy = fy; c.cx = cx; c.cy = cy;
     c.focusM = focusM;
@@ -22,6 +23,7 @@ JNIEXPORT jlong JNICALL Java_ra_scan3d_probe_LiveFusion_nCreate(JNIEnv* env, jcl
     if (d) env->ReleaseStringUTFChars(dir, d);
     c.volN = volN;
     c.threads = threads;
+    c.anchors = anchors == JNI_TRUE;
     return reinterpret_cast<jlong>(new Engine(c));
 }
 
@@ -47,11 +49,29 @@ JNIEXPORT jdoubleArray JNICALL Java_ra_scan3d_probe_LiveFusion_nStatus(JNIEnv* e
     double v[] = {(double)s.state, s.fps, (double)s.tracks, (double)s.mapTracks, (double)s.mapPoints, (double)s.kfs,
                   (double)s.depthMaps, (double)s.verts, (double)s.tris, s.msTrack, s.msDepth, s.msFuse, s.msMesh,
                   (double)s.meshVersion, s.focusM, s.volSide, (double)s.axis, (double)s.dropped, (double)s.frames,
-                  (double)s.lostFrames, s.initParallax};
+                  (double)s.lostFrames, s.initParallax, (double)s.anchors, s.anchorFixMm};
     jsize n = (jsize)(sizeof v / sizeof v[0]);
     jdoubleArray a = env->NewDoubleArray(n);
     env->SetDoubleArrayRegion(a, 0, n, v);
     return a;
+}
+
+// Снимок-якорь сделан в момент t (середина выдержки, часы гироскопа); его номер — как в имени файла.
+JNIEXPORT void JNICALL Java_ra_scan3d_probe_LiveFusion_nAnchorPhoto(JNIEnv*, jclass, jlong h, jint id, jlong t) {
+    E(h)->anchorPhoto(id, t);
+}
+
+// Положения снимков по их общему расчёту: на каждый номер — 9 чисел поворота (мир → камера) и центр камеры.
+JNIEXPORT void JNICALL Java_ra_scan3d_probe_LiveFusion_nSetAnchors(JNIEnv* env, jclass, jlong h, jintArray ids,
+                                                                    jdoubleArray r9, jdoubleArray c3) {
+    jsize n = env->GetArrayLength(ids);
+    if (n <= 0 || env->GetArrayLength(r9) < n * 9 || env->GetArrayLength(c3) < n * 3) return;
+    std::vector<jint> id(n);
+    std::vector<double> R((size_t)n * 9), C((size_t)n * 3);
+    env->GetIntArrayRegion(ids, 0, n, id.data());
+    env->GetDoubleArrayRegion(r9, 0, n * 9, R.data());
+    env->GetDoubleArrayRegion(c3, 0, n * 3, C.data());
+    E(h)->setAnchorPoses(std::vector<int>(id.begin(), id.end()), R, C);
 }
 
 JNIEXPORT jboolean JNICALL Java_ra_scan3d_probe_LiveFusion_nPose(JNIEnv* env, jclass, jlong h, jdoubleArray out) {

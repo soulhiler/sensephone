@@ -90,6 +90,8 @@ public class CaptureActivity extends Activity implements SensorEventListener {
     private final ExecutorService meshPull = Executors.newSingleThreadExecutor();
     private volatile String liveSaved = "";
     private volatile boolean photosOn = false; // снимки для точного расчёта вдобавок к живой модели
+    private volatile LiveFusion anchorLf;       // живая модель, которой отдаём положения снимков-якорей
+    private volatile boolean anchorsThisScan;   // в этой съёмке снимки служат якорями живой модели
     private Button bPhotos, bStudy;
     private boolean studyOn;
     private volatile String liveNote = "";
@@ -202,6 +204,23 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             @Override
             public void onStatus(String st) {
                 liveNote = st;
+            }
+
+            @Override
+            public void onPoses(int[] ids, double[] r9, double[] c3, double ratio, int images, long ms) {
+                LiveFusion f = anchorLf;
+                if (f != null && ids.length >= 3) f.setAnchors(ids, r9, c3);
+                String fr = "";
+                if (ratio > 0) {
+                    fr = String.format(Locale.US, " · фокусное по снимкам ×%.3f", ratio);
+                    // уточнённое фокусное запоминаем для следующих съёмок — только по достаточному числу снимков
+                    if (ids.length >= 8 && ratio > 0.9 && ratio < 1.1) {
+                        getSharedPreferences("calib", MODE_PRIVATE).edit().putFloat("focal_ratio", (float) ratio)
+                                .putInt("focal_views", ids.length).apply();
+                        fr += " (запомнено)";
+                    }
+                }
+                liveNote = String.format(Locale.US, "снимки-якоря: сошлось %d из %d (%.0f с)%s", ids.length, images, ms / 1000.0, fr);
             }
         });
 
@@ -627,8 +646,10 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             File dir = new File(root, scanName);
             dir.mkdirs();
             double focusM = lockedFocus > 0.05f ? 1.0 / lockedFocus : 0;
-            LiveFusion lfn = new LiveFusion(yuvSize.getWidth(), yuvSize.getHeight(), yfx, yfy, ycx, ycy, focusM, lockedExp,
-                    sensorOrient, dir.getAbsolutePath());
+            final double fr = focalRatio(); // фокусное, уточнённое по снимкам прошлых съёмок
+            final boolean withAnchors = photosOn;
+            LiveFusion lfn = new LiveFusion(yuvSize.getWidth(), yuvSize.getHeight(), yfx * fr, yfy * fr, ycx, ycy, focusM, lockedExp,
+                    sensorOrient, dir.getAbsolutePath(), withAnchors);
             float[] q;
             synchronized (qLock) {
                 q = qNow.clone();
@@ -638,17 +659,21 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             meshVer = 0;
             volShown = null;
             lf = lfn;
-            liveNote = "";
+            anchorLf = withAnchors ? lfn : null;
+            anchorsThisScan = withAnchors;
+            if (withAnchors) live.start(scanName, fx, cx, cy, true); // фокусное в расчёт снимков — заводское: так видна поправка
+            liveNote = fr != 1.0 ? String.format(Locale.US, "фокусное уточнено по прошлой съёмке: ×%.3f", fr) : "";
             ui.post(() -> {
                 liveMesh.clear();
-                liveMesh.setCamera(yfx, yuvSize.getWidth(), yuvSize.getHeight(), sensorOrient);
+                liveMesh.setCamera(yfx * fr, yuvSize.getWidth(), yuvSize.getHeight(), sensorOrient);
                 liveMesh.setSource(lfn::pose);
                 liveMesh.setFollow(true);
                 liveMesh.setVisibility(android.view.View.VISIBLE);
                 bPhotos.setEnabled(false);
             });
         } else {
-            live.start(scanName, fx, cx, cy);
+            anchorsThisScan = false;
+            live.start(scanName, fx, cx, cy, false);
             liveNote = "живое облако: появится после 3 снимков";
             ui.post(() -> {
                 live3d.setCloud(null);
@@ -733,6 +758,9 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             final int g = ++burstSeq;
             CaptureRequest.Builder b = dev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
             b.addTarget(jpeg.getSurface());
+            // кадр видео — в тот же миг, что снимок: слежение не прерывается на время серии, и положение камеры
+            // в момент снимка известно точно (это и делает снимок якорем)
+            if (lf != null && yuv != null) b.addTarget(yuv.getSurface());
             locked(b);
             b.set(CaptureRequest.JPEG_QUALITY, (byte) 95);
             b.set(CaptureRequest.JPEG_ORIENTATION, 0); // все снимки в одной ориентации матрицы — под одну калибровку
@@ -852,7 +880,17 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         inFlight = false;
         final byte[] img = c.img;
         writer.execute(() -> save(path, file, "image/jpeg", img));
-        if (c.blur <= BLUR_MAX_PX && !LiveFusion.available) live.addImage(file, img); // запасное облако — только по резким
+        if (c.blur <= BLUR_MAX_PX) { // только резкие
+            if (!LiveFusion.available) {
+                live.addImage(file, img); // запасное облако
+            } else if (anchorsThisScan) {
+                LiveFusion af = anchorLf;
+                if (af != null) {
+                    af.anchorPhoto(idx, c.ts + c.exp / 2 + c.skew / 2); // тот же отсчёт времени, что у кадров видео
+                    live.addImage(file, img);
+                }
+            }
+        }
         final boolean bad = c.blur > BLUR_MAX_PX;
         final double blur = c.blur;
         ui.post(() -> {
@@ -1024,8 +1062,9 @@ public class CaptureActivity extends Activity implements SensorEventListener {
                             + "4. Касание окна — облёт модели пальцем. «Стоп» — модель сохраняется.\n"
                             + "Кнопка «Цвет»/«Изучено»: красное — смотрели мало, зелёное — достаточно. "
                             + "Чем дольше и ближе смотрите на место, тем точнее там форма и цвет.\n"
-                            + (photosOn ? "5. «Фото: да» — вдобавок снимки для точного расчёта (нужно замирать).\n"
-                            : "5. «Фото: нет» — только живая модель; нажмите, чтобы добавить снимки.\n"));
+                            + (photosOn ? "5. «Фото: да» — вдобавок снимки-якоря (замирать на миг): по ним телефон "
+                            + "поправляет ошибку слежения, накопленную за круг, и уточняет фокусное для следующих съёмок.\n"
+                            : "5. «Фото: нет» — только живая модель; нажмите, чтобы добавить снимки-якоря.\n"));
                     if (!liveSaved.isEmpty()) s.append('\n').append(liveSaved).append('\n');
                 } else {
                     s.append("\nКАК СНИМАТЬ\n"
@@ -1103,6 +1142,9 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         if (st[LiveFusion.ST_VOLSIDE] > 0)
             s.append(String.format(Locale.US, "куб модели %.0f см · слежение %.0f мс/кадр\n",
                     st[LiveFusion.ST_VOLSIDE] * 100, st[LiveFusion.ST_MS_TRACK]));
+        if (st.length > LiveFusion.ST_ANCHOR_FIX && st[LiveFusion.ST_ANCHORS] > 0)
+            s.append(String.format(Locale.US, "якоря: %d снимков · модель поправлена по ним до %.1f мм\n",
+                    (int) st[LiveFusion.ST_ANCHORS], st[LiveFusion.ST_ANCHOR_FIX]));
     }
 
     /** Свежая сетка и куб — в окно модели (в фоновом потоке). */
@@ -1126,8 +1168,18 @@ public class CaptureActivity extends Activity implements SensorEventListener {
     /** Достроить модель, переложить её файлы в Загрузки рядом со снимками. Выполняется в потоке записи. */
     private void finishLive(LiveFusion f, String path, String name) {
         String sum;
+        String anchorNote = "";
         try {
+            if (anchorsThisScan && f == anchorLf) {
+                // последний расчёт по снимкам — ещё до завершения модели, чтобы она успела поправиться
+                liveNote = "жду расчёт по снимкам (до 2 мин)…";
+                if (!live.awaitIdle(120000)) anchorNote = "\nрасчёт по снимкам не успел — модель без последних якорей";
+                File cj = live.camerasJson();
+                byte[] data = cj != null && cj.exists() ? readAll(cj) : null;
+                if (data != null) save(path, "anchors_cameras.json", "application/json", data);
+            }
             sum = f.finish();
+            if (f == anchorLf) anchorLf = null;
             pullMesh(f);
         } catch (Throwable t) {
             sum = "ошибка: " + t;
@@ -1158,7 +1210,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         f.release();
         deleteRec(dir);
         final String msg = (model ? "Модель сохранена: Загрузки/Scan3D/" + name + "/live_model.ply"
-                : "Модель не получилась — см. live_log.txt в Загрузки/Scan3D/" + name) + "\n" + sum;
+                : "Модель не получилась — см. live_log.txt в Загрузки/Scan3D/" + name) + "\n" + sum + anchorNote;
         liveSaved = msg;
         liveNote = "";
     }
@@ -1183,6 +1235,12 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         if (l != null) for (File c : l) deleteRec(c);
         //noinspection ResultOfMethodCallIgnored
         f.delete();
+    }
+
+    /** Поправка фокусного по прошлой съёмке со снимками (OpenMVG уточняет его по многим снимкам); 1 — нет данных. */
+    private double focalRatio() {
+        float r = getSharedPreferences("calib", MODE_PRIVATE).getFloat("focal_ratio", 1f);
+        return r > 0.9f && r < 1.1f ? r : 1.0;
     }
 
     /** Видео для слежения: 640×480, иначе ближайшее 4:3 не шире 800. */

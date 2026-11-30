@@ -248,6 +248,7 @@ void Engine::process(FrameData& f) {
     }
     prevT_ = f.t;
     prev_ = std::move(pyr);
+    resolveAnchors();
 
     // для экрана
     const double t1 = nowMs();
@@ -737,12 +738,7 @@ void Engine::dispatchDepth(int ki) {
     }
     if (j.src.empty()) return;
     if (driftTest_ > 0) {
-        // искусственный дрейф слежения: со временем растут масштаб, поворот и сдвиг
-        double tt = (k.t - kf0T_) * 1e-9;
-        Sim3 D;
-        D.s = 1 + driftTest_ * tt;
-        D.R = expSO3(V3(0.3, 1, 0.2) * (driftTest_ * tt * 0.15));
-        D.t = V3(0.004, -0.002, 0.003) * (driftTest_ * tt * 10);
+        Sim3 D = driftAt(k.t);
         j.ref.P = D.mapPose(j.ref.P);
         for (DepthView& d : j.src) d.P = D.mapPose(d.P);
     }
@@ -764,7 +760,24 @@ void Engine::mapLoop() {
         Job j;
         {
             std::unique_lock<std::mutex> l(jm_);
-            jcv_.wait(l, [&] { return mapStop_ || !jobs_.empty(); });
+            jcv_.wait(l, [&] {
+                std::lock_guard<std::mutex> la(am_);
+                return mapStop_ || !jobs_.empty() || anchorsDirty_;
+            });
+            bool dirty;
+            {
+                std::lock_guard<std::mutex> la(am_);
+                dirty = anchorsDirty_;
+            }
+            if (dirty) {
+                l.unlock();
+                try {
+                    if (rebuildAnchors()) { refuse(); publishMesh(1.5f); }
+                } catch (const std::exception& e) {
+                    logf("ошибка якорей: %s", e.what());
+                }
+                continue;
+            }
             if (jobs_.empty()) break;
             if (!mapStop_) while (jobs_.size() > 3) jobs_.pop_front(); // не отставать: берём свежие
             j = std::move(jobs_.front());
@@ -848,6 +861,32 @@ void Engine::runJob(Job& j) {
                 std::snprintf(alignNote, sizeof alignNote, "; к модели не приложилась (%d точек, %.1f → %.1f мм)", used, e0 * 1000,
                               e1 * 1000);
             }
+        }
+        const size_t kfBytes = depth.d.size() * 3 + (j.rgb ? j.rgb->size() : 0) + 256;
+        if (cfg_.anchors && !refuseOff_ && fusedBytes_ + kfBytes > (size_t)300 << 20) {
+            refuseOff_ = true;
+            fused_.clear();
+            fused_.shrink_to_fit();
+            fusedBytes_ = 0;
+            logf("якоря: хранить карты для повторного вплавления больше негде (300 МБ) — дальше без поправки по снимкам");
+        }
+        if (cfg_.anchors && !refuseOff_) {   // запомнить, что вплавляем (в масштабе слежения) — для повторного вплавления по якорям
+            fusedBytes_ += kfBytes;
+            FusedKF fk;
+            fk.t = j.t;
+            fk.P = j.ref.P;
+            fk.K = j.ref.K;
+            fk.w = depth.w;
+            fk.h = depth.h;
+            fk.d.resize(depth.d.size());
+            fk.wt.resize(depth.d.size());
+            for (size_t q = 0; q < depth.d.size(); q++) {
+                fk.d[q] = (uint16_t)std::min(65535.f, std::max(0.f, depth.d[q] * 10000.f + 0.5f));
+                fk.wt[q] = (uint8_t)std::min(255.f, wimg.d[q] * 100.f + 0.5f);
+            }
+            fk.rgb = j.rgb;
+            fk.F = corr_;
+            fused_.push_back(std::move(fk));
         }
         Pose Pm = corr_.mapPose(j.ref.P);
         if (corr_.s != 1.0) for (float& d : depth.d) d *= (float)corr_.s;
@@ -1108,6 +1147,12 @@ std::string Engine::finish() {
             if (map_.joinable()) map_.join();
         }
         finished_ = true;
+        bool dirty;
+        {
+            std::lock_guard<std::mutex> la(am_);
+            dirty = anchorsDirty_;
+        }
+        if (dirty && rebuildAnchors()) refuse();
         publishMesh(depthMaps_ >= 6 ? 1.5f : 0.5f);
         // проверка осей гироскопа по готовой съёмке: повороты между ключевыми кадрами по картинке и по гироскопу
         std::vector<double> err[4];
@@ -1152,6 +1197,282 @@ std::string Engine::finish() {
     logf("поправка дрейфа к концу: масштаб ×%.3f, поворот %.2f°, сдвиг %.1f мм; приложено карт %d, не приложилось %d",
          corr_.s, angleOf(corr_.R) * DEG, norm(corr_.t) * 1000, aligned_, alignRejected_);
     return std::string(buf);
+}
+
+// ---------------------------------------------------------------- снимки-якоря
+
+// Искусственный дрейф для проверки — как у настоящего слежения: ошибка копится по пути. Каждый шаг камеры
+// растягивается и поворачивается на текущий «уплывший» масштаб и поворот, плюс медленный снос; поворот и масштаб
+// меняются вокруг текущего положения камеры, а не вокруг начала (иначе стоящая камера «ехала» бы сама).
+Sim3 Engine::driftAt(int64_t t) const {
+    Sim3 D;
+    if (driftTest_ <= 0 || traj_.empty()) return D;
+    if (driftTraj_.size() > traj_.size() || (!driftTraj_.empty() && driftTraj_.front().first != traj_.front().first))
+        driftTraj_.clear();
+    auto sAt = [&](int64_t tn) { double tt = std::max(0.0, (tn - kf0T_) * 1e-9); return 1 + driftTest_ * tt; };
+    auto rAt = [&](int64_t tn) { double tt = std::max(0.0, (tn - kf0T_) * 1e-9); return expSO3(V3(0.3, 1, 0.2) * (driftTest_ * tt * 0.15)); };
+    const V3 vel = V3(0.004, -0.002, 0.003) * (driftTest_ * 10); // снос, м/с
+    for (size_t k = driftTraj_.size(); k < traj_.size(); k++) {
+        const int64_t tk = traj_[k].first;
+        const V3 Ck = traj_[k].second.center();
+        V3 Cd = Ck;
+        if (k > 0) {
+            const int64_t tp = traj_[k - 1].first;
+            const V3 Cp = traj_[k - 1].second.center();
+            const Sim3& Dp = driftTraj_[k - 1].second;
+            const int64_t tm = (tp + tk) / 2;
+            Cd = Dp.apply(Cp) + rAt(tm) * (Ck - Cp) * sAt(tm) + vel * ((tk - tp) * 1e-9);
+        }
+        Sim3 Dk;
+        Dk.s = sAt(tk);
+        Dk.R = rAt(tk);
+        Dk.t = Cd - Dk.R * Ck * Dk.s;
+        driftTraj_.emplace_back(tk, Dk);
+    }
+    auto it = std::lower_bound(driftTraj_.begin(), driftTraj_.end(), t,
+                               [](const std::pair<int64_t, Sim3>& e, int64_t v) { return e.first < v; });
+    if (it == driftTraj_.end()) return driftTraj_.back().second;
+    if (it != driftTraj_.begin() && (t - (it - 1)->first) < (it->first - t)) --it;
+    return it->second;
+}
+
+void Engine::anchorPhoto(int id, int64_t t) {
+    if (!cfg_.anchors) return;
+    std::lock_guard<std::mutex> l(am_);
+    anchorReq_.emplace_back(id, t);
+}
+
+void Engine::setAnchorPoses(const std::vector<int>& ids, const std::vector<double>& R9, const std::vector<double>& C3) {
+    {
+        std::lock_guard<std::mutex> l(am_);
+        for (size_t i = 0; i < ids.size(); i++) {
+            Anchor& a = anchors_[ids[i]];
+            for (int q = 0; q < 9; q++) a.Rsfm.m[q] = R9[i * 9 + q];
+            a.Csfm = V3(C3[i * 3], C3[i * 3 + 1], C3[i * 3 + 2]);
+            a.sfmOk = true;
+        }
+        // снимки, которых нет в новом расчёте, больше не якоря
+        for (auto& e : anchors_)
+            if (std::find(ids.begin(), ids.end(), e.first) == ids.end()) e.second.sfmOk = false;
+        anchorsDirty_ = true;
+    }
+    if (cfg_.sync) {
+        if (rebuildAnchors()) { refuse(); publishMesh(1.5f); }
+    } else {
+        jcv_.notify_all();
+    }
+}
+
+bool Engine::poseAt(int64_t t, Pose& P) const {
+    if (traj_.empty() || t < traj_.front().first - 100000000LL || t > traj_.back().first) return false;
+    auto it = std::lower_bound(traj_.begin(), traj_.end(), t,
+                               [](const std::pair<int64_t, Pose>& e, int64_t v) { return e.first < v; });
+    if (it == traj_.begin()) { P = it->second; return std::llabs(it->first - t) < 100000000LL; }
+    auto a = it - 1;
+    if (it == traj_.end()) { P = a->second; return std::llabs(a->first - t) < 100000000LL; }
+    if (it->first - a->first > 300000000LL) return false; // разрыв в слежении
+    double al = (double)(t - a->first) / std::max<int64_t>(1, it->first - a->first);
+    V3 Ca = a->second.center(), Cb = it->second.center();
+    M3 Ra = a->second.R, Rb = it->second.R;
+    P.R = orthonormalize(Ra * expSO3(logSO3(Ra.t() * Rb) * al));
+    P.t = -(P.R * (Ca * (1 - al) + Cb * al));
+    return true;
+}
+
+void Engine::resolveAnchors() {
+    std::lock_guard<std::mutex> l(am_);
+    if (anchorReq_.empty() || traj_.empty()) return;
+    std::vector<std::pair<int, int64_t>> rest;
+    for (const auto& r : anchorReq_) {
+        if (r.second > traj_.back().first) { rest.push_back(r); continue; } // кадры ещё не дошли
+        Anchor& a = anchors_[r.first];
+        a.t = r.second;
+        Pose P;
+        a.trkOk = poseAt(r.second, P);
+        if (a.trkOk) a.trk = driftTest_ > 0 ? driftAt(r.second).mapPose(P) : P;
+        logf("снимок-якорь %d: положение по слежению %s", r.first, a.trkOk ? "есть" : "нет (слежения не было)");
+    }
+    anchorReq_.swap(rest);
+}
+
+// Поправки по якорям — дополняющий фильтр. Приложение к модели (по глубине) точно на коротком отрезке, но по
+// большому кругу его ошибка копится. Якоря (положения снимков по их общему расчёту) не копят ошибку, но каждый
+// по отдельности шумнее. Поэтому: у каждого якоря смотрим, насколько «модель по якорю» расходится с «моделью как
+// построена», сглаживаем это расхождение по времени (берём из якорей медленную часть) и прикладываем ко всем
+// вплавленным картам. Быстрая, местная часть остаётся от приложения к модели.
+bool Engine::fusedAt(int64_t t, Sim3& F) const {
+    if (fused_.empty()) return false;
+    auto it = std::lower_bound(fused_.begin(), fused_.end(), t, [](const FusedKF& e, int64_t v) { return e.t < v; });
+    const int64_t lim = 700000000LL; // 0.7 с — дальше карты нет, якорь не с чем сравнить
+    if (it == fused_.begin()) { if (it->t - t > lim) return false; F = it->F; return true; }
+    if (it == fused_.end()) { if (t - fused_.back().t > lim) return false; F = fused_.back().F; return true; }
+    auto pr = it - 1;
+    if (it->t - pr->t > 2 * lim) return false;
+    double al = (double)(t - pr->t) / std::max<int64_t>(1, it->t - pr->t);
+    F = lerpSim3(pr->F, it->F, al);
+    return true;
+}
+
+bool Engine::rebuildAnchors() {
+    std::vector<std::pair<int64_t, Anchor>> av;
+    {
+        std::lock_guard<std::mutex> l(am_);
+        anchorsDirty_ = false;
+        for (const auto& e : anchors_)
+            if (e.second.trkOk && e.second.sfmOk) av.emplace_back(e.second.t, e.second);
+    }
+    if (refuseOff_) return false;
+    std::sort(av.begin(), av.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    // только якоря, у которых рядом есть вплавленная карта: с ними сравниваем
+    std::vector<Sim3> Fa;
+    {
+        std::vector<std::pair<int64_t, Anchor>> keep;
+        for (auto& e : av) {
+            Sim3 F;
+            if (fusedAt(e.first, F)) { keep.push_back(e); Fa.push_back(F); }
+        }
+        av.swap(keep);
+    }
+    const int n = (int)av.size();
+    if (n < 3) { logf("якоря: пригодных %d — мало (нужно 3)", n); return false; }
+    // Система снимков → система модели: по всем якорям сразу, к их положениям в модели, как она построена.
+    // Тогда расхождения — это только несогласие, а не перенос модели целиком.
+    std::vector<V3> cs, cm;
+    for (int i = 0; i < n; i++) { cs.push_back(av[i].second.Csfm); cm.push_back(Fa[i].apply(av[i].second.trk.center())); }
+    Sim3 G;
+    if (!fitSim3(cs, cm, G)) { logf("якоря: положения снимков не сопоставились"); return false; }
+    // повороты по снимкам и по модели должны совпасть (гироскоп держит поворот) — иначе расчёт снимков ошибся
+    std::vector<double> rotErr;
+    for (int i = 0; i < n; i++) {
+        M3 Rws = av[i].second.Rsfm.t(), Rwm = Fa[i].R * av[i].second.trk.R.t();
+        rotErr.push_back(angleOf((G.R * Rws) * Rwm.t()) * 180 / M_PI);
+    }
+    double medRot = medianOf(rotErr);
+    if (medRot > 8) { logf("якоря: повороты не совпали (медиана %.1f°) — расчёт снимков не принят", medRot); return false; }
+    // Масштаб поправки у якоря. Слежение копит ошибку масштаба по пути: каждый его шаг растянут на свой текущий
+    // масштаб. Поэтому масштаб видно по отношению длин отрезков между якорями: |по снимкам| / |по слежению| — это
+    // масштаб в середине отрезка. Отрезки до 2.5 с, вес по длине (короткий — шумный), по времени — прямая.
+    struct SegS { double t, r, w; };
+    std::vector<SegS> seg;
+    for (int i = 0; i < n; i++)
+        for (int k = i + 1; k < n; k++) {
+            double dt = (av[k].first - av[i].first) * 1e-9;
+            if (dt > 2.5) break;
+            double lg = norm(G.apply(av[k].second.Csfm) - G.apply(av[i].second.Csfm));
+            double lt = norm(av[k].second.trk.center() - av[i].second.trk.center());
+            if (lg < 0.02 || lt < 1e-6) continue; // меньше 2 см — шум снимков сравним с отрезком
+            seg.push_back({(av[i].first + av[k].first) * 0.5e-9, lg / lt, lg * lg});
+        }
+    auto scaleAt = [&](double t, double fallback) -> double {
+        double sw = 0, st = 0, sr = 0, stt = 0, str = 0;
+        for (const SegS& q : seg) {
+            double u = (q.t - t) / 1.5, w = q.w * std::exp(-0.5 * u * u);
+            sw += w; st += w * q.t; sr += w * q.r; stt += w * q.t * q.t; str += w * q.t * q.r;
+        }
+        if (sw <= 0) return fallback;
+        double mt = st / sw, mr = sr / sw, vt = stt / sw - mt * mt, cv = str / sw - mt * mr;
+        if (vt < 0.05) return mr;
+        double tc = std::max(seg.front().t - 1.5, std::min(seg.back().t + 1.5, t));
+        return mr + cv / vt * (tc - mt);
+    };
+    const V3 c = volC_;
+    std::vector<AnchorDelta> dl;
+    for (int i = 0; i < n; i++) {
+        const Anchor& a = av[i].second;
+        // поправка «по якорю»: камера якоря точно на своё место по снимкам, поворот — по снимкам
+        Sim3 L;
+        M3 Rwt = a.trk.R.t(), Rws = a.Rsfm.t();
+        L.R = orthonormalize((G.R * Rws) * Rwt.t());
+        L.s = scaleAt(a.t * 1e-9, Fa[i].s);
+        if (!(L.s > 0.5 * Fa[i].s && L.s < 2 * Fa[i].s)) L.s = Fa[i].s;
+        V3 Ct = a.trk.center();
+        L.t = G.apply(a.Csfm) - L.R * Ct * L.s;
+        // расхождение с тем, как построено: Δ = L ∘ F⁻¹, разложить около центра объёма
+        Sim3 D = compose(L, inverse(Fa[i]));
+        AnchorDelta d;
+        d.t = a.t;
+        d.lr = logSO3(D.R);
+        d.ls = std::log(D.s);
+        d.tau = D.apply(c) - c;
+        d.w = 1;
+        dl.push_back(d);
+    }
+    // Сглаживание с защитой от выбросов: якорь, чьё расхождение сильно отличается от соседей, теряет вес
+    deltas_ = dl;
+    for (int pass = 0; pass < 2; pass++) {
+        std::vector<double> res;
+        for (const AnchorDelta& d : dl) res.push_back(norm(deltaAt(d.t).apply(c) - c - d.tau));
+        double med = medianOf(res);
+        for (size_t i = 0; i < dl.size(); i++) {
+            double r = res[i] / std::max(1e-4, 3 * med);
+            dl[i].w = r > 1 ? 1 / (r * r) : 1;
+        }
+        deltas_ = dl;
+    }
+    double maxTau = 0, maxS = 0;
+    for (const AnchorDelta& d : dl) {
+        Sim3 D = deltaAt(d.t);
+        maxTau = std::max(maxTau, norm(D.apply(c) - c));
+        maxS = std::max(maxS, std::fabs(D.s - 1));
+    }
+    anchorMode_ = true;
+    {
+        std::lock_guard<std::mutex> l(sm_);
+        st_.anchors = n;
+        st_.anchorFixMm = maxTau * 1000;
+    }
+    logf("якоря: %d снимков, масштаб снимков→модели ×%.4f, расхождение поворотов %.2f°, поправка модели: сдвиг центра до %.1f мм, масштаб до %.2f%%",
+         n, G.s, medRot, maxTau * 1000, maxS * 100);
+    return true;
+}
+
+Sim3 Engine::deltaAt(int64_t t) const {
+    Sim3 D;
+    if (deltas_.empty()) return D;
+    const double sig = 2.0; // с: медленная часть — из якорей
+    double sw = 0, ls = 0;
+    V3 lr, tau;
+    for (const AnchorDelta& d : deltas_) {
+        double u = (d.t - t) * 1e-9 / sig, w = d.w * std::exp(-0.5 * u * u);
+        sw += w; lr += d.lr * w; ls += d.ls * w; tau += d.tau * w;
+    }
+    if (sw < 1e-12) { // далеко от всех якорей — ближайший
+        const AnchorDelta* b = &deltas_.front();
+        for (const AnchorDelta& d : deltas_) if (std::llabs(d.t - t) < std::llabs(b->t - t)) b = &d;
+        sw = 1; lr = b->lr; ls = b->ls; tau = b->tau;
+    }
+    D.R = expSO3(lr / sw);
+    D.s = std::exp(ls / sw);
+    const V3 c = volC_;
+    D.t = c + tau / sw - D.R * c * D.s;
+    return D;
+}
+
+void Engine::refuse() {
+    if (!volInit_ || fused_.empty() || deltas_.empty()) return;
+    const double t0 = nowMs();
+    vol_.init(volC_, volSide_, cfg_.volN);
+    for (FusedKF& fk : fused_) {
+        fk.F = compose(deltaAt(fk.t), fk.F);
+        const Sim3& L = fk.F;
+        ImgF depth, w;
+        depth.alloc(fk.w, fk.h);
+        w.alloc(fk.w, fk.h);
+        for (size_t q = 0; q < fk.d.size(); q++) {
+            depth.d[q] = fk.d[q] * 1e-4f * (float)L.s;
+            w.d[q] = fk.wt[q] * 0.01f;
+        }
+        Cam Kc = fk.K; // цвет — того же размера, что глубина
+        vol_.integrate(depth, w, fk.K, L.mapPose(fk.P), *fk.rgb, Kc, cfg_.threads);
+    }
+    // дальше прикладывать новые карты от поправленного места
+    corr_ = compose(deltaAt(fused_.back().t), corr_);
+    deltas_.clear(); // расхождение приложено
+    {
+        std::lock_guard<std::mutex> l(sm_);
+        corrShown_ = corr_;
+    }
+    logf("модель вплавлена заново по якорям: карт %d, %.0f мс", (int)fused_.size(), nowMs() - t0);
 }
 
 } // namespace lf

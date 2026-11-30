@@ -212,6 +212,22 @@ struct Sim3 {
         return o;
     }
 };
+// a∘b: сначала b, потом a
+inline Sim3 compose(const Sim3& a, const Sim3& b) {
+    Sim3 o;
+    o.R = a.R * b.R;
+    o.s = a.s * b.s;
+    o.t = a.R * b.t * a.s + a.t;
+    return o;
+}
+inline Sim3 inverse(const Sim3& a) {
+    Sim3 o;
+    o.R = a.R.t();
+    o.s = 1 / a.s;
+    o.t = o.R * a.t * (-o.s);
+    return o;
+}
+
 
 // Простой генератор случайных чисел (одинаковый на телефоне и в проверке).
 struct Rng {
