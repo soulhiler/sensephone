@@ -1200,6 +1200,13 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             r = 2.5f * c.getResources().getDisplayMetrics().density;
         }
 
+        // Размер — ровно как у изображения камеры. Без этого простой View при высоте «по содержимому»
+        // занимает всё место, и кнопки уезжают за край экрана.
+        @Override
+        protected void onMeasure(int ws, int hs) {
+            setMeasuredDimension(ref.getMeasuredWidth(), ref.getMeasuredHeight());
+        }
+
         void set(float[] p, int orientation, int w, int h) {
             pts = p;
             orient = orientation;
