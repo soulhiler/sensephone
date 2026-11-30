@@ -197,6 +197,22 @@ struct Pose {
     V3 toCam(const V3& X) const { return R * X + t; }
 };
 
+// Подобие: X_модели = s·R·X_слежения + t. Поправка дрейфа слежения (сдвиг, поворот и масштаб).
+struct Sim3 {
+    M3 R = M3::I();
+    V3 t;
+    double s = 1;
+    V3 apply(const V3& p) const { return R * p * s + t; }
+    V3 inv(const V3& X) const { return R.t() * (X - t) / s; }
+    // положение камеры в системе модели (координаты камеры умножены на s — проекция та же, глубины ×s)
+    Pose mapPose(const Pose& P) const {
+        Pose o;
+        o.R = P.R * R.t();
+        o.t = P.t * s - o.R * t;
+        return o;
+    }
+};
+
 // Простой генератор случайных чисел (одинаковый на телефоне и в проверке).
 struct Rng {
     uint64_t s;

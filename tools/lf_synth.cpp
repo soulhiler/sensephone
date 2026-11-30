@@ -138,7 +138,24 @@ int main(int argc, char** argv) {
     eng.setUp(up_d.x, up_d.y, up_d.z);
     std::printf("фокус (правда) %.3f м, задано %.3f м\n", tf, cfg.focusM);
 
+    // ошибка модели во времени: шар и пол, медиана отклонения вершин, мм
+    const V3 SphC0 = Rcw0 * (sc.S - C0);
+    const V3 nGr = Rcw0 * V3(0, 1, 0);
+    const double dGr = dot(nGr, Rcw0 * (V3(0, sc.ground, 0) - C0));
+    auto medErr = [&](const std::vector<V3>& verts, double s, double& es, double& eg, int& ns, int& ng) {
+        std::vector<double> a, b;
+        for (const V3& v : verts) {
+            V3 p = v * s;
+            double ds = norm(p - SphC0);
+            if (ds < sc.r * 1.15) a.push_back(std::fabs(ds - sc.r));
+            else if (std::fabs(dot(nGr, p) - dGr) < 0.03 && ds > 0.1) b.push_back(std::fabs(dot(nGr, p) - dGr));
+        }
+        auto med = [](std::vector<double> v) { if (v.empty()) return -1.0; std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end()); return v[v.size() / 2]; };
+        es = med(a); eg = med(b); ns = (int)a.size(); ng = (int)b.size();
+    };
     std::vector<uint8_t> Y(W * Hh), U(W * Hh / 4), Vv(W * Hh / 4);
+    int meshKnown = 0;
+    std::vector<std::pair<double, std::vector<V3>>> snaps;
     Rng noise(7);
     const double noiseAmp = std::getenv("LF_NOISE") ? atof(std::getenv("LF_NOISE")) : 3.0;
     int nf = (int)(T * 30);
@@ -187,7 +204,16 @@ int main(int argc, char** argv) {
         auto a = std::chrono::steady_clock::now();
         eng.frame((int64_t)(t * 1e9), Y.data(), W, U.data(), Vv.data(), W / 2, 1);
         msSum += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
-        if (k % 30 == 0) {
+        if (k % 60 == 59) {
+            std::vector<float> mv;
+            std::vector<uint32_t> mf;
+            meshKnown = eng.meshCopy(-1, mv, mf);
+            int stride = std::getenv("LF_STRIDE") ? atoi(std::getenv("LF_STRIDE")) : 10;
+            std::vector<V3> verts;
+            for (size_t q = 0; q + 2 < mv.size(); q += stride) verts.emplace_back(mv[q], mv[q + 1], mv[q + 2]);
+            snaps.emplace_back(t, verts);
+        }
+        if (k % 30 == 0 && std::getenv("LF_VERBOSE")) {
             Status s = eng.status();
             std::printf("t=%.1f с: состояние %d, точек %d (карты %d), ключевых %d, глубин %d, вершин %d\n", t, s.state, s.tracks,
                         s.mapTracks, s.kfs, s.depthMaps, s.verts);
@@ -229,6 +255,13 @@ int main(int argc, char** argv) {
     std::printf("траектория: положений %d, ошибка %.1f мм (после подгонки масштаба ×%.3f — %.1f мм)\n", n,
                 n ? 1000 * std::sqrt(se / n) : -1.0, sbest, n ? 1000 * std::sqrt(se2 / n) : -1.0);
 
+    // модель во времени — после подгонки масштаба (видна форма, а не общий масштаб от фокуса)
+    for (auto& sn : snaps) {
+        double es, eg;
+        int ns, ng;
+        medErr(sn.second, sbest, es, eg, ns, ng);
+        std::printf("  модель на %4.1f с: шар %.2f мм (%d вершин), пол %.2f мм (%d вершин)\n", sn.first, es * 1000, ns, eg * 1000, ng);
+    }
     // сетка: расстояние вершин до поверхности шара и пола
     FILE* mp = std::fopen("/tmp/lf_test/live_model.ply", "rb");
     if (!mp) { std::printf("сетки нет\n"); return 1; }
@@ -243,9 +276,9 @@ int main(int argc, char** argv) {
     double dG = dot(nG, Rcw0 * (V3(0, sc.ground, 0) - C0));
     std::vector<V3> verts;
     for (int i = 0; i < nv; i++) {
-        float v[6];
+        float v[6], q;
         uint8_t c[3];
-        if (std::fread(v, 4, 6, mp) != 6 || std::fread(c, 1, 3, mp) != 3) break;
+        if (std::fread(v, 4, 6, mp) != 6 || std::fread(c, 1, 3, mp) != 3 || std::fread(&q, 4, 1, mp) != 1) break;
         verts.emplace_back(v[0], v[1], v[2]);
     }
     std::fclose(mp);

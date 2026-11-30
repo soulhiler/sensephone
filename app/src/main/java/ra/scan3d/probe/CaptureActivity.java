@@ -90,7 +90,8 @@ public class CaptureActivity extends Activity implements SensorEventListener {
     private final ExecutorService meshPull = Executors.newSingleThreadExecutor();
     private volatile String liveSaved = "";
     private volatile boolean photosOn = false; // снимки для точного расчёта вдобавок к живой модели
-    private Button bPhotos;
+    private Button bPhotos, bStudy;
+    private boolean studyOn;
     private volatile String liveNote = "";
     private TextView status;
     private Button bStart, bShot, bTorch;
@@ -232,8 +233,17 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         bProcess.setText("Расчёт");
         bPhotos = new Button(this);
         bPhotos.setText("Фото: нет");
+        bStudy = new Button(this);
+        bStudy.setText("Цвет");
+        bStudy.setOnClickListener(v -> {
+            studyOn = !studyOn;
+            bStudy.setText(studyOn ? "Изучено" : "Цвет");
+            if (liveMesh != null) liveMesh.setStudied(studyOn);
+        });
+        bStudy.setEnabled(LiveFusion.available);
         row2.addView(bProcess, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         row2.addView(bPhotos, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        row2.addView(bStudy, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         row2.addView(bProbe, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         if (!LiveFusion.available) {
             photosOn = true; // без своей библиотеки остаётся только съёмка снимками
@@ -617,8 +627,8 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             File dir = new File(root, scanName);
             dir.mkdirs();
             double focusM = lockedFocus > 0.05f ? 1.0 / lockedFocus : 0;
-            LiveFusion lfn = new LiveFusion(yuvSize.getWidth(), yuvSize.getHeight(), yfx, yfy, ycx, ycy, focusM, sensorOrient,
-                    dir.getAbsolutePath());
+            LiveFusion lfn = new LiveFusion(yuvSize.getWidth(), yuvSize.getHeight(), yfx, yfy, ycx, ycy, focusM, lockedExp,
+                    sensorOrient, dir.getAbsolutePath());
             float[] q;
             synchronized (qLock) {
                 q = qNow.clone();
@@ -1012,6 +1022,8 @@ public class CaptureActivity extends Activity implements SensorEventListener {
                             + "2. «Старт» — и плавно сдвиньтесь вбок на ладонь, пока не загорятся зелёные точки.\n"
                             + "3. Медленно обходите предмет по кругу, не останавливаясь. Модель растёт в окне справа.\n"
                             + "4. Касание окна — облёт модели пальцем. «Стоп» — модель сохраняется.\n"
+                            + "Кнопка «Цвет»/«Изучено»: красное — смотрели мало, зелёное — достаточно. "
+                            + "Чем дольше и ближе смотрите на место, тем точнее там форма и цвет.\n"
                             + (photosOn ? "5. «Фото: да» — вдобавок снимки для точного расчёта (нужно замирать).\n"
                             : "5. «Фото: нет» — только живая модель; нажмите, чтобы добавить снимки.\n"));
                     if (!liveSaved.isEmpty()) s.append('\n').append(liveSaved).append('\n');

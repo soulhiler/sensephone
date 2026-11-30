@@ -31,13 +31,15 @@ struct DenseStats {
     int rejected = 0;   // отброшено проверкой по каждой опоре
 };
 
+// conf — уверенность каждой точки глубины (0…1): насколько хорошо совпали окна
 bool computeDepth(const DepthView& ref, const std::vector<const DepthView*>& src, float dmin, float dmax,
-                  const DenseParams& prm, ImgF& depth, DenseStats& st);
+                  const DenseParams& prm, ImgF& depth, ImgF& conf, DenseStats& st);
 
 struct Mesh {
-    std::vector<float> v;     // по 9 чисел на вершину: x y z nx ny nz r g b (цвет 0..1)
+    static constexpr int VS = 10; // чисел на вершину: x y z nx ny nz r g b изученность (сумма весов взглядов)
+    std::vector<float> v;
     std::vector<uint32_t> f;  // по 3 номера на треугольник
-    int nv() const { return (int)(v.size() / 9); }
+    int nv() const { return (int)(v.size() / VS); }
     int nf() const { return (int)(f.size() / 3); }
 };
 
@@ -48,15 +50,20 @@ public:
     V3 org;  // угол куба (центр нулевой ячейки — org + vox/2)
     bool ready = false;
     void init(const V3& center, double side, int n);
-    // depth и rgb — одного размера (rgb по 3 байта), K и P — для них
-    void integrate(const ImgF& depth, const std::vector<uint8_t>& rgb, const Cam& K, const Pose& P, float trunc,
-                   int threads);
-    void extract(Mesh& out, int minW) const;
+    // Вплавить карту глубины. weight — вес каждой точки (качество взгляда, 0…~2), той же величины, что depth;
+    // Kd — для них. Цвет — с полного кадра rgb (по 3 байта) с калибровкой Kc; положение P общее.
+    // Ничего не забывается: форма и цвет — средние по всем взглядам с их весами.
+    void integrate(const ImgF& depth, const ImgF& weight, const Cam& Kd, const Pose& P, const std::vector<uint8_t>& rgb,
+                   const Cam& Kc, int threads);
+    void extract(Mesh& out, float minW) const;
     size_t observed() const;
+    // значение (−1…1, доля от trunc) и его наклон на метр в точке мира; false — если рядом мало наблюдений
+    bool sample(const V3& p, float& f, V3& grad, float minW) const;
+    float trunc = 0;   // толщина слоя вокруг поверхности, м (4 ячейки)
 
 private:
-    std::vector<float> tsdf_;
-    std::vector<uint8_t> w_, col_;
+    std::vector<float> tsdf_, w_;
+    std::vector<float> col_, cw_;   // сумма цвета×вес и сумма весов цвета
     mutable std::vector<int32_t> vid_;
     size_t at(int x, int y, int z) const { return ((size_t)z * N + y) * N + x; }
 };

@@ -31,6 +31,7 @@ Engine::Engine(const Config& c) : cfg_(c) {
     logf("Scan3D живая модель: кадр %dx%d fx=%.2f fy=%.2f cx=%.2f cy=%.2f, фокус %.3f м, матрица %d°, объём %d³",
          c.w, c.h, c.fx, c.fy, c.cx, c.cy, c.focusM, c.sensorOrientation, c.volN);
     st_.focusM = c.focusM;
+    if (const char* e = std::getenv("LF_DRIFT")) driftTest_ = std::atof(e);
     if (!cfg_.sync) {
         trk_ = std::thread(&Engine::trackLoop, this);
         map_ = std::thread(&Engine::mapLoop, this);
@@ -91,6 +92,16 @@ M3 Engine::gyroBetween(int64_t t0, int64_t t1, bool* gap) {
     return orthonormalize(R);
 }
 
+double Engine::gyroRate(int64_t t) {
+    std::lock_guard<std::mutex> l(gm_);
+    double best = 1e18, r = 0;
+    for (const auto& e : g_) {
+        double d = std::fabs((double)(e.first - t));
+        if (d < best) { best = d; r = norm(e.second); }
+    }
+    return best < 50e6 ? r : 0;
+}
+
 void Engine::setUp(double ux, double uy, double uz) {
     std::lock_guard<std::mutex> l(sm_);
     upDev_ = normalized(V3(ux, uy, uz));
@@ -112,12 +123,16 @@ bool Engine::frame(int64_t t, const uint8_t* Y, int ys, const uint8_t* U, const 
     }
     const int hw = w / 2, hh = h / 2;
     fd->rgbHalf.resize((size_t)hw * hh * 3);
+    fd->u.assign((size_t)hw * hh, 128);
+    fd->v.assign((size_t)hw * hh, 128);
     for (int y = 0; y < hh; y++)
         for (int x = 0; x < hw; x++) {
             const uint8_t* y0 = Y + (size_t)(2 * y) * ys + 2 * x;
             float yy = 0.25f * (y0[0] + y0[1] + y0[ys] + y0[ys + 1]);
-            float u = U ? (float)U[(size_t)y * uvs + (size_t)x * uvps] - 128.f : 0.f;
-            float v = V ? (float)V[(size_t)y * uvs + (size_t)x * uvps] - 128.f : 0.f;
+            uint8_t ub = U ? U[(size_t)y * uvs + (size_t)x * uvps] : 128, vb = V ? V[(size_t)y * uvs + (size_t)x * uvps] : 128;
+            fd->u[(size_t)y * hw + x] = ub;
+            fd->v[(size_t)y * hw + x] = vb;
+            float u = (float)ub - 128.f, v = (float)vb - 128.f;
             float r = yy + 1.402f * v, g = yy - 0.344f * u - 0.714f * v, b = yy + 1.772f * u;
             uint8_t* o = &fd->rgbHalf[((size_t)y * hw + x) * 3];
             o[0] = (uint8_t)std::max(0.f, std::min(255.f, r));
@@ -589,6 +604,23 @@ void Engine::makeKeyframe(FrameData& f, const Pyr& pyr) {
     }
     k.half = std::make_shared<const ImgF>(pyr.lv[1]);
     k.rgb = std::make_shared<std::vector<uint8_t>>(f.rgbHalf);
+    {
+        const int w = cfg_.w, h = cfg_.h, hw = w / 2;
+        auto full = std::make_shared<std::vector<uint8_t>>((size_t)w * h * 3);
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                float yy = f.gray.at(x, y);
+                size_t ci = (size_t)(y / 2) * hw + x / 2;
+                float u = (float)f.u[ci] - 128.f, v = (float)f.v[ci] - 128.f;
+                float rr = yy + 1.402f * v, gg = yy - 0.344f * u - 0.714f * v, bb = yy + 1.772f * u;
+                uint8_t* o = &(*full)[((size_t)y * w + x) * 3];
+                o[0] = (uint8_t)std::max(0.f, std::min(255.f, rr));
+                o[1] = (uint8_t)std::max(0.f, std::min(255.f, gg));
+                o[2] = (uint8_t)std::max(0.f, std::min(255.f, bb));
+            }
+        k.rgbFull = full;
+    }
+    k.blurPx = gyroRate(f.t) * cfg_.expNs * 1e-9 * K_.fx;
     k.pyr = std::make_shared<Pyr>(pyr);
     k.medDepth = medianDepthNow();
     for (const Track& tr : tracks_) if (tr.mp >= 0) k.mpObs.emplace_back(tr.mp, tr.p);
@@ -603,6 +635,7 @@ void Engine::makeKeyframe(FrameData& f, const Pyr& pyr) {
         int age = (int)kfs_.size() - i;
         if (age >= 2) kfs_[i].pyr.reset();
         if (age >= 40) { kfs_[i].half.reset(); kfs_[i].rgb.reset(); }
+        if (age >= 2) kfs_[i].rgbFull.reset(); // полный цвет нужен только своему заданию на глубину
     }
     int nMap = 0;
     for (const Track& tr : tracks_) nMap += tr.mp >= 0;
@@ -673,6 +706,8 @@ void Engine::dispatchDepth(int ki) {
     j.ref.K = Kh_;
     j.ref.P = k.P;
     j.rgb = k.rgb;
+    j.rgbFull = k.rgbFull;
+    j.blurPx = k.blurPx;
     j.medDepth = k.medDepth;
     j.t = k.t;
     const V3 Ck = k.P.center();
@@ -701,6 +736,16 @@ void Engine::dispatchDepth(int ki) {
             if (norm(kfs_[cnd[q].i].P.center() - c0) > 0.03 * k.medDepth) { add(cnd[q].i); break; }
     }
     if (j.src.empty()) return;
+    if (driftTest_ > 0) {
+        // искусственный дрейф слежения: со временем растут масштаб, поворот и сдвиг
+        double tt = (k.t - kf0T_) * 1e-9;
+        Sim3 D;
+        D.s = 1 + driftTest_ * tt;
+        D.R = expSO3(V3(0.3, 1, 0.2) * (driftTest_ * tt * 0.15));
+        D.t = V3(0.004, -0.002, 0.003) * (driftTest_ * tt * 10);
+        j.ref.P = D.mapPose(j.ref.P);
+        for (DepthView& d : j.src) d.P = D.mapPose(d.P);
+    }
     if (cfg_.sync) {
         runJob(j);
     } else {
@@ -743,7 +788,7 @@ void Engine::runJob(Job& j) {
     float dmin = 1e9f, dmax = 0;
     for (int c = 0; c < 8; c++) {
         V3 X = vol_.org + V3((c & 1) ? 1 : 0, (c & 2) ? 1 : 0, (c & 4) ? 1 : 0) * (vol_.vox * vol_.N);
-        float z = (float)j.ref.P.toCam(X).z;
+        float z = (float)j.ref.P.toCam(corr_.inv(X)).z; // угол куба — в системе слежения
         dmin = std::min(dmin, z);
         dmax = std::max(dmax, z);
     }
@@ -752,20 +797,70 @@ void Engine::runJob(Job& j) {
     if (dmax <= dmin * 1.1f) return;
     std::vector<const DepthView*> src;
     for (auto& s : j.src) src.push_back(&s);
-    ImgF depth;
+    ImgF depth, conf;
     DenseStats ds;
     DenseParams prm;
     prm.threads = cfg_.threads;
-    bool ok = computeDepth(j.ref, src, dmin, dmax, prm, depth, ds);
+    bool ok = computeDepth(j.ref, src, dmin, dmax, prm, depth, conf, ds);
+    // Вес взгляда для каждой точки: уверенность совпадения × прямота взгляда на поверхность × близость × резкость
+    const float wBlur = 1.f / (1.f + (float)(j.blurPx * j.blurPx) / 2.25f);
+    double wMean = 0;
+    int wN = 0;
+    ImgF wimg;
+    wimg.alloc(depth.w, depth.h);
+    if (ok) {
+        const Cam& K = j.ref.K;
+        for (int y = 1; y < depth.h - 1; y++)
+            for (int x = 1; x < depth.w - 1; x++) {
+                float z = depth.at(x, y);
+                if (z <= 0) continue;
+                float zr = depth.at(x + 1, y), zl = depth.at(x - 1, y), zd = depth.at(x, y + 1), zu = depth.at(x, y - 1);
+                V3 c = K.ray(x, y) * z;
+                V3 dx = zr > 0 ? K.ray(x + 1, y) * zr - c : (zl > 0 ? c - K.ray(x - 1, y) * zl : V3());
+                V3 dy = zd > 0 ? K.ray(x, y + 1) * zd - c : (zu > 0 ? c - K.ray(x, y - 1) * zu : V3());
+                V3 n = cross(dx, dy);
+                double nn = norm(n);
+                float cosA = nn > 1e-12 ? (float)std::fabs(dot(n, c) / (nn * norm(c))) : 0.5f;
+                float wAng = std::max(0.f, std::min(1.f, (cosA - 0.15f) / 0.85f));
+                float rel = (float)(j.medDepth / z);
+                float wDist = std::min(2.f, rel * rel);
+                float wv = conf.at(x, y) * wAng * wDist * wBlur;
+                wimg.d[(size_t)y * depth.w + x] = wv;
+                if (wv > 0) { wMean += wv; wN++; }
+            }
+    }
     const double t1 = nowMs();
+    char alignNote[160] = "";
     if (ok && ds.valid > 200) {
-        float trunc = std::max(4 * vol_.vox, 0.015f * (float)j.medDepth);
-        vol_.integrate(depth, *j.rgb, j.ref.K, j.ref.P, trunc, cfg_.threads);
+        // Сначала приложить карту к уже построенной модели (поправка дрейфа слежения: сдвиг, поворот, масштаб),
+        // потом вплавлять. Иначе на втором круге уплывшие карты разрушают то, что уже построено.
+        if (depthMaps_ >= 4 && !std::getenv("LF_NOALIGN")) {
+            Sim3 T = corr_;
+            double e0 = 0, e1 = 0;
+            int used = 0;
+            if (alignToModel(depth, j.ref.K, j.ref.P, T, &e0, &e1, &used)) {
+                corr_ = T;
+                aligned_++;
+                std::snprintf(alignNote, sizeof alignNote, "; к модели: %.1f → %.1f мм по %d точкам, масштаб ×%.3f", e0 * 1000,
+                              e1 * 1000, used, corr_.s);
+            } else {
+                alignRejected_++;
+                std::snprintf(alignNote, sizeof alignNote, "; к модели не приложилась (%d точек, %.1f → %.1f мм)", used, e0 * 1000,
+                              e1 * 1000);
+            }
+        }
+        Pose Pm = corr_.mapPose(j.ref.P);
+        if (corr_.s != 1.0) for (float& d : depth.d) d *= (float)corr_.s;
+        Cam Kc = K_;
+        vol_.integrate(depth, wimg, j.ref.K, Pm, *j.rgbFull, Kc, cfg_.threads);
         depthMaps_++;
+        std::lock_guard<std::mutex> l(sm_);
+        corrShown_ = corr_;
     }
     const double t2 = nowMs();
-    logf("глубина кадра %d: опор %d, диапазон %.3f–%.3f м, верных точек %d (отброшено проверкой %d), %.0f мс (сравнение %.0f, сглаживание %.0f), сшивание %.0f мс",
-         j.kf, (int)src.size(), dmin, dmax, ds.valid, ds.rejected, t1 - t0, ds.msCost, ds.msSgm, t2 - t1);
+    logf("глубина кадра %d: опор %d, диапазон %.3f–%.3f м, верных точек %d (отброшено проверкой %d), %.0f мс (сравнение %.0f, сглаживание %.0f), сшивание %.0f мс%s",
+         j.kf, (int)src.size(), dmin, dmax, ds.valid, ds.rejected, t1 - t0, ds.msCost, ds.msSgm, t2 - t1, alignNote);
+    logf("   вес взгляда: средний %.2f, смаз %.1f пкс (резкость %.2f)", wN ? wMean / wN : 0.0, j.blurPx, wBlur);
     if (cfg_.saveKF && !cfg_.workDir.empty()) {
         char name[256];
         const int w = depth.w, h = depth.h;
@@ -808,10 +903,125 @@ void Engine::runJob(Job& j) {
         st_.depthMaps = depthMaps_;
     }
     sinceMesh_++;
-    if (sinceMesh_ >= 2 || nowMs() - lastMeshMs_ > 1500) publishMesh(3);
+    if (sinceMesh_ >= 2 || nowMs() - lastMeshMs_ > 1500) publishMesh(1.5f);
 }
 
-void Engine::publishMesh(int minW) {
+// Приложить карту глубины к модели: найти подобие T, при котором её точки ложатся на нулевой уровень объёма.
+// Гаусс–Ньютон по 7 числам (поворот, сдвиг, логарифм масштаба), с ослаблением выбросов.
+bool Engine::alignToModel(const ImgF& depth, const Cam& K, const Pose& P, Sim3& T, double* before, double* after, int* used) {
+    std::vector<V3> pts;
+    const M3 Rwc = P.R.t();
+    for (int y = 2; y < depth.h - 2; y += 3)
+        for (int x = 2; x < depth.w - 2; x += 3) {
+            float z = depth.at(x, y);
+            if (z <= 0) continue;
+            pts.push_back(Rwc * (K.ray(x, y) * z - P.t));
+        }
+    *used = 0;
+    if (pts.size() < 300) return false;
+    const double tr = vol_.trunc, hub = 0.3 * tr;
+    auto eval = [&](const Sim3& S, int& n) {
+        double e = 0;
+        n = 0;
+        for (const V3& p : pts) {
+            float f;
+            V3 g;
+            if (!vol_.sample(S.apply(p), f, g, 2.f) || std::fabs(f) > 0.9f) continue;
+            e += std::fabs(f) * tr;
+            n++;
+        }
+        return n ? e / n : 1e9;
+    };
+    int n0;
+    *before = eval(T, n0);
+    if (n0 < 300 || n0 < 0.2 * pts.size()) { *used = n0; *after = *before; return false; }
+    // Зона нечувствительности: если карта и так ложится на модель в пределах шума глубины — не трогаем.
+    // Иначе поправка гоняется за шумом и сама начинает уплывать (проверено на нарисованной сцене).
+    const double deadband = std::max(0.002, 0.25 * tr);
+    if (*before < deadband) { *used = n0; *after = *before; return true; }
+    Sim3 S = T;
+    for (int it = 0; it < 10; it++) {
+        double H[49] = {0}, g[7] = {0};
+        int n = 0;
+        for (const V3& p : pts) {
+            V3 q = S.apply(p);
+            float f;
+            V3 gr;
+            if (!vol_.sample(q, f, gr, 2.f) || std::fabs(f) > 0.9f) continue;
+            double r = f * tr;
+            V3 G = gr * tr;  // наклон расстояния (м на м)
+            double w = std::fabs(r) < hub ? 1.0 : hub / std::fabs(r);
+            V3 jr = cross(q, G);
+            double J[7] = {jr.x, jr.y, jr.z, G.x, G.y, G.z, dot(G, q)};
+            for (int a = 0; a < 7; a++) {
+                g[a] += w * J[a] * r;
+                for (int b = 0; b < 7; b++) H[a * 7 + b] += w * J[a] * J[b];
+            }
+            n++;
+        }
+        if (n < 300) break;
+        // мягкая привязка к прежней поправке: за один кадр ожидаем не больше ~0.5°, 5 мм, 1% масштаба
+        {
+            const double sd2 = 0.002 * 0.002;
+            const double sig[7] = {0.5 * M_PI / 180, 0.5 * M_PI / 180, 0.5 * M_PI / 180, 0.005, 0.005, 0.005, 0.01};
+            Sim3 D;  // накопленный шаг от T
+            D.s = S.s / T.s;
+            D.R = S.R * T.R.t();
+            V3 dl = logSO3(D.R);
+            V3 dtr = S.t - (D.R * T.t) * D.s;
+            double cur[7] = {dl.x, dl.y, dl.z, dtr.x, dtr.y, dtr.z, std::log(D.s)};
+            for (int a = 0; a < 7; a++) {
+                double w = sd2 / (sig[a] * sig[a]);
+                H[a * 8] += w;
+                g[a] += w * cur[a];
+            }
+        }
+        double tracev = 0;
+        for (int a = 0; a < 7; a++) tracev += H[a * 8];
+        for (int a = 0; a < 7; a++) H[a * 8] += 1e-4 * tracev / 7 + 1e-12;
+        // решение 7×7 (Холецкий на месте)
+        double L[49] = {0}, d[7];
+        bool okc = true;
+        for (int i = 0; i < 7 && okc; i++)
+            for (int j = 0; j <= i; j++) {
+                double sm = H[i * 7 + j];
+                for (int k = 0; k < j; k++) sm -= L[i * 7 + k] * L[j * 7 + k];
+                if (i == j) { if (sm <= 0) { okc = false; break; } L[i * 7 + i] = std::sqrt(sm); }
+                else L[i * 7 + j] = sm / L[j * 7 + j];
+            }
+        if (!okc) break;
+        double y[7];
+        for (int i = 0; i < 7; i++) {
+            double sm = -g[i];
+            for (int k = 0; k < i; k++) sm -= L[i * 7 + k] * y[k];
+            y[i] = sm / L[i * 7 + i];
+        }
+        for (int i = 6; i >= 0; i--) {
+            double sm = y[i];
+            for (int k = i + 1; k < 7; k++) sm -= L[k * 7 + i] * d[k];
+            d[i] = sm / L[i * 7 + i];
+        }
+        V3 dth(d[0], d[1], d[2]), dt(d[3], d[4], d[5]);
+        double es = std::exp(d[6]);
+        M3 dR = expSO3(dth);
+        S.R = orthonormalize(dR * S.R);
+        S.t = (dR * S.t) * es + dt;
+        S.s *= es;
+        if (norm(dth) < 1e-5 && norm(dt) < 1e-5 && std::fabs(d[6]) < 1e-5) break;
+    }
+    int n1;
+    *after = eval(S, n1);
+    *used = n1;
+    // не больше разумного скачка за один кадр и только если стало лучше
+    double dAng = angleOf(S.R * T.R.t()) * DEG;
+    double dSc = std::fabs(std::log(S.s / T.s));
+    double dTr = norm(S.t - T.t);
+    if (*after >= 0.85 * *before || n1 < 0.8 * n0 || dAng > 4 || dSc > 0.08 || dTr > 0.03) return false;
+    T = S;
+    return true;
+}
+
+void Engine::publishMesh(float minW) {
     if (!volInit_) return;
     const double t0 = nowMs();
     Mesh m;
@@ -844,8 +1054,9 @@ Status Engine::status() {
 
 bool Engine::pose(double R[9], double t[3]) {
     std::lock_guard<std::mutex> l(sm_);
-    for (int i = 0; i < 9; i++) R[i] = shownPose_.R.m[i];
-    t[0] = shownPose_.t.x; t[1] = shownPose_.t.y; t[2] = shownPose_.t.z;
+    Pose P = corrShown_.mapPose(shownPose_); // в системе модели: окно показывает её с того же места
+    for (int i = 0; i < 9; i++) R[i] = P.R.m[i];
+    t[0] = P.t.x; t[1] = P.t.y; t[2] = P.t.z;
     return poseOk_;
 }
 
@@ -876,7 +1087,8 @@ void Engine::mapPointsCopy(std::vector<float>& p) {
     p.clear();
     for (const MapPt& m : mps_) {
         if (!m.ok || m.acc.n < 2) continue;
-        float v[6] = {(float)m.X.x, (float)m.X.y, (float)m.X.z, m.rgb[0], m.rgb[1], m.rgb[2]};
+        V3 X = corrShown_.apply(m.X);
+        float v[6] = {(float)X.x, (float)X.y, (float)X.z, m.rgb[0], m.rgb[1], m.rgb[2]};
         p.insert(p.end(), v, v + 6);
     }
 }
@@ -896,7 +1108,7 @@ std::string Engine::finish() {
             if (map_.joinable()) map_.join();
         }
         finished_ = true;
-        publishMesh(depthMaps_ >= 6 ? 3 : 1);
+        publishMesh(depthMaps_ >= 6 ? 1.5f : 0.5f);
         // проверка осей гироскопа по готовой съёмке: повороты между ключевыми кадрами по картинке и по гироскопу
         std::vector<double> err[4];
         const M3 Pa = Pcd_[axis_];
@@ -937,6 +1149,8 @@ std::string Engine::finish() {
                   "кадров %d (пропущено %d), ключевых %d, карт глубины %d, точек карты %d, вершин %d, треугольников %d, потерь %d",
                   s.frames, s.dropped, s.kfs, s.depthMaps, s.mapPoints, s.verts, s.tris, s.lostFrames);
     logf("ИТОГ: %s; файлы:%s", buf, saved.c_str());
+    logf("поправка дрейфа к концу: масштаб ×%.3f, поворот %.2f°, сдвиг %.1f мм; приложено карт %d, не приложилось %d",
+         corr_.s, angleOf(corr_.R) * DEG, norm(corr_.t) * 1000, aligned_, alignRejected_);
     return std::string(buf);
 }
 

@@ -10,11 +10,12 @@ static Engine* E(jlong h) { return reinterpret_cast<Engine*>(h); }
 extern "C" {
 
 JNIEXPORT jlong JNICALL Java_ra_scan3d_probe_LiveFusion_nCreate(JNIEnv* env, jclass, jint w, jint h, jdouble fx, jdouble fy,
-                                                                 jdouble cx, jdouble cy, jdouble focusM, jint orient,
-                                                                 jstring dir, jint volN, jint threads) {
+                                                                 jdouble cx, jdouble cy, jdouble focusM, jdouble expNs,
+                                                                 jint orient, jstring dir, jint volN, jint threads) {
     lf::Config c;
     c.w = w; c.h = h; c.fx = fx; c.fy = fy; c.cx = cx; c.cy = cy;
     c.focusM = focusM;
+    c.expNs = expNs;
     c.sensorOrientation = orient;
     const char* d = env->GetStringUTFChars(dir, nullptr);
     c.workDir = d ? d : "";
@@ -71,7 +72,7 @@ JNIEXPORT jfloatArray JNICALL Java_ra_scan3d_probe_LiveFusion_nTracks(JNIEnv* en
     return a;
 }
 
-// out[0] — float[] вершин (по 9 чисел), out[1] — int[] треугольников. Возвращает номер версии сетки.
+// out[0] — float[] вершин (по 10 чисел: место, нормаль, цвет, изученность), out[1] — int[] треугольников. Возвращает номер версии сетки.
 JNIEXPORT jint JNICALL Java_ra_scan3d_probe_LiveFusion_nMesh(JNIEnv* env, jclass, jlong h, jint known, jobjectArray out) {
     std::vector<float> v;
     std::vector<uint32_t> f;

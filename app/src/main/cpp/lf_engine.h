@@ -21,6 +21,7 @@ struct Config {
     int w = 640, h = 480;
     double fx = 464, fy = 464, cx = 319.5, cy = 239.5;
     double focusM = 0;        // расстояние до предмета по фокусу, м (0 — неизвестно)
+    double expNs = 0;         // выдержка кадра, нс (для оценки смаза по гироскопу; 0 — без учёта)
     int sensorOrientation = 90;
     std::string workDir;      // куда писать журнал, ключевые кадры и модель
     bool sync = false;        // всё в вызывающем потоке (для проверки на компьютере)
@@ -62,6 +63,7 @@ private:
         int64_t t = 0;
         ImgF gray;
         std::vector<uint8_t> rgbHalf;
+        std::vector<uint8_t> u, v;   // цвет (половинное разрешение) — для полного цветного кадра ключевых
     };
     struct Track {
         P2 p;
@@ -82,6 +84,8 @@ private:
         double medDepth = 0;
         std::shared_ptr<const ImgF> half;            // уменьшенная яркость для глубины
         std::shared_ptr<std::vector<uint8_t>> rgb;
+        std::shared_ptr<std::vector<uint8_t>> rgbFull;  // 640×480 — цвет модели
+        double blurPx = 0;                           // смаз кадра по гироскопу
         M3 gyroPrev;                                 // поворот от прошлого ключевого кадра по гироскопу (оси камеры)
         bool gyroOk = false;
         std::shared_ptr<Pyr> pyr;                    // полная пирамида — только у последних, для возврата после потери
@@ -91,6 +95,8 @@ private:
         int kf = 0;
         DepthView ref;                               // положения скопированы: связка может их потом уточнить
         std::shared_ptr<std::vector<uint8_t>> rgb;
+        std::shared_ptr<std::vector<uint8_t>> rgbFull;
+        double blurPx = 0;
         std::vector<DepthView> src;
         double medDepth = 0;
         int64_t t = 0;
@@ -105,6 +111,7 @@ private:
     std::mutex gm_;
     std::deque<std::pair<int64_t, V3>> g_;
     M3 gyroBetween(int64_t t0, int64_t t1, bool* gap);
+    double gyroRate(int64_t t);   // скорость поворота около момента t, рад/с
 
     // поток слежения
     std::thread trk_, map_;
@@ -137,6 +144,7 @@ private:
     void relocalize(FrameData& f, const Pyr& pyr);
     void makeKeyframe(FrameData& f, const Pyr& pyr);
     void localBA();
+    double driftTest_ = 0;           // для проверки на компьютере: искусственный дрейф (LF_DRIFT)
     void dispatchDepth(int kfIndex);
     double medianDepthNow();
 
@@ -150,8 +158,12 @@ private:
     Volume vol_;
     bool volInit_ = false;
     double lastMeshMs_ = 0;
+    Sim3 corr_;                      // поправка дрейфа: слежение → модель (только поток построения)
+    Sim3 corrShown_;                 // её копия для показа (под sm_)
+    int aligned_ = 0, alignRejected_ = 0;
+    bool alignToModel(const ImgF& depth, const Cam& K, const Pose& P, Sim3& T, double* before, double* after, int* used);
     int sinceMesh_ = 0;
-    void publishMesh(int minW);
+    void publishMesh(float minW);
 
     // общее для показа
     std::mutex sm_;

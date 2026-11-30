@@ -30,6 +30,7 @@ final class LiveView extends GLSurfaceView {
     }
 
     private volatile boolean follow = true;
+    private volatile boolean studied = false; // показ «изученности» вместо цвета
     private volatile float yaw = 0, pitch = 25, distMul = 1.6f;
     private volatile long lastTouch;
     private volatile double fx = 464.6;
@@ -106,6 +107,11 @@ final class LiveView extends GLSurfaceView {
         return follow;
     }
 
+    /** Раскрасить модель по изученности: красное — смотрели мало, жёлтое — средне, зелёное — достаточно. */
+    void setStudied(boolean s) {
+        studied = s;
+    }
+
     void setMesh(float[] v, int[] f) {
         queueEvent(() -> rend.upload(v, f));
     }
@@ -124,7 +130,7 @@ final class LiveView extends GLSurfaceView {
     }
 
     private final class Rend implements GLSurfaceView.Renderer {
-        private int prog, uMvp, uView, uFlat;
+        private int prog, uMvp, uView, uFlat, uStudy;
         private final int[] bufs = new int[3];
         private int nIdx, nBox;
         private final float[] proj = new float[16], view = new float[16], mvp = new float[16];
@@ -151,7 +157,7 @@ final class LiveView extends GLSurfaceView {
 
         private void uploadBox(double[] v) {
             double c0 = v[0], c1 = v[1], c2 = v[2], s = v[3] / 2;
-            float[] d = new float[24 * 9];
+            float[] d = new float[24 * 10];
             int k = 0;
             for (int e = 0; e < 12; e++) {
                 int axis = e / 4, a = e % 4;
@@ -166,6 +172,7 @@ final class LiveView extends GLSurfaceView {
                     d[k++] = (float) (c2 + p[2]);
                     d[k++] = 0; d[k++] = 0; d[k++] = 1;
                     d[k++] = 0.35f; d[k++] = 0.8f; d[k++] = 1f;
+                    d[k++] = 100f;
                 }
             }
             FloatBuffer fb = ByteBuffer.allocateDirect(d.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
@@ -182,8 +189,11 @@ final class LiveView extends GLSurfaceView {
             String vs = "#version 300 es\n"
                     + "uniform mat4 uMvp; uniform mat4 uView;\n"
                     + "layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm; layout(location=2) in vec3 aCol;\n"
+                    + "layout(location=3) in float aW; uniform float uStudy;\n"
                     + "out vec3 vCol; out vec3 vN;\n"
-                    + "void main(){ vCol=aCol; vN=mat3(uView)*aNrm; gl_Position=uMvp*vec4(aPos,1.0); }\n";
+                    + "void main(){ float k=clamp(aW/6.0,0.0,1.0);\n"
+                    + " vec3 st= k<0.5 ? mix(vec3(0.9,0.15,0.1),vec3(0.95,0.85,0.1),k*2.0) : mix(vec3(0.95,0.85,0.1),vec3(0.15,0.8,0.25),k*2.0-1.0);\n"
+                    + " vCol= uStudy>0.5 ? st*st : aCol; vN=mat3(uView)*aNrm; gl_Position=uMvp*vec4(aPos,1.0); }\n";
             String fs = "#version 300 es\nprecision mediump float;\n"
                     + "in vec3 vCol; in vec3 vN; uniform float uFlat; out vec4 o;\n"
                     + "void main(){ vec3 n=normalize(vN); float l=0.32+0.68*abs(n.z);\n"
@@ -195,6 +205,7 @@ final class LiveView extends GLSurfaceView {
             uMvp = GLES30.glGetUniformLocation(prog, "uMvp");
             uView = GLES30.glGetUniformLocation(prog, "uView");
             uFlat = GLES30.glGetUniformLocation(prog, "uFlat");
+            uStudy = GLES30.glGetUniformLocation(prog, "uStudy");
             GLES30.glGenBuffers(3, bufs, 0);
             nIdx = 0;
             nBox = 0;
@@ -215,14 +226,14 @@ final class LiveView extends GLSurfaceView {
             vh = Math.max(1, h);
         }
 
+        // вершина: место, нормаль, цвет, изученность — 10 чисел
         private void attribs(int buf) {
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, buf);
-            GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, 36, 0);
-            GLES30.glVertexAttribPointer(1, 3, GLES30.GL_FLOAT, false, 36, 12);
-            GLES30.glVertexAttribPointer(2, 3, GLES30.GL_FLOAT, false, 36, 24);
-            GLES30.glEnableVertexAttribArray(0);
-            GLES30.glEnableVertexAttribArray(1);
-            GLES30.glEnableVertexAttribArray(2);
+            GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, 40, 0);
+            GLES30.glVertexAttribPointer(1, 3, GLES30.GL_FLOAT, false, 40, 12);
+            GLES30.glVertexAttribPointer(2, 3, GLES30.GL_FLOAT, false, 40, 24);
+            GLES30.glVertexAttribPointer(3, 1, GLES30.GL_FLOAT, false, 40, 36);
+            for (int a = 0; a < 4; a++) GLES30.glEnableVertexAttribArray(a);
         }
 
         @Override
@@ -291,12 +302,14 @@ final class LiveView extends GLSurfaceView {
             GLES30.glDisable(GLES30.GL_CULL_FACE);
             if (nIdx > 0) {
                 GLES30.glUniform1f(uFlat, 0f);
+                GLES30.glUniform1f(uStudy, studied ? 1f : 0f);
                 attribs(bufs[0]);
                 GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, bufs[1]);
                 GLES30.glDrawElements(GLES30.GL_TRIANGLES, nIdx, GLES30.GL_UNSIGNED_INT, 0);
             }
             if (nBox > 0) {
                 GLES30.glUniform1f(uFlat, 1f);
+                GLES30.glUniform1f(uStudy, 0f);
                 attribs(bufs[2]);
                 GLES30.glDrawArrays(GLES30.GL_LINES, 0, nBox);
             }

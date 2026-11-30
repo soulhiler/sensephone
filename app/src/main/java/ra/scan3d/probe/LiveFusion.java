@@ -36,7 +36,8 @@ final class LiveFusion {
     final double fx, fy, cx, cy;
     final String dir;
 
-    LiveFusion(int w, int hh, double fx, double fy, double cx, double cy, double focusM, int orientation, String dir) {
+    LiveFusion(int w, int hh, double fx, double fy, double cx, double cy, double focusM, double expNs, int orientation,
+               String dir) {
         this.width = w;
         this.height = hh;
         this.fx = fx;
@@ -46,7 +47,7 @@ final class LiveFusion {
         this.orientation = orientation;
         this.dir = dir;
         int threads = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
-        h = nCreate(w, hh, fx, fy, cx, cy, focusM, orientation, dir, 128, threads);
+        h = nCreate(w, hh, fx, fy, cx, cy, focusM, expNs, orientation, dir, 128, threads);
     }
 
     void gyro(long t, float x, float y, float z) {
@@ -149,8 +150,8 @@ final class LiveFusion {
         }
     }
 
-    private static native long nCreate(int w, int h, double fx, double fy, double cx, double cy, double focusM, int orient,
-                                       String dir, int volN, int threads);
+    private static native long nCreate(int w, int h, double fx, double fy, double cx, double cy, double focusM,
+                                       double expNs, int orient, String dir, int volN, int threads);
     private static native void nGyro(long h, long t, float x, float y, float z);
     private static native void nSetUp(long h, double x, double y, double z);
     private static native boolean nFrame(long h, long t, java.nio.ByteBuffer y, int ys, java.nio.ByteBuffer u,
