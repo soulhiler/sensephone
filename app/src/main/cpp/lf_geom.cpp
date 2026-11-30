@@ -1,5 +1,6 @@
 #include "lf_geom.h"
 
+#include <array>
 #include <cmath>
 
 namespace lf {
@@ -216,6 +217,255 @@ bool RayAcc::solve(V3& X) const {
     if (!solveSPD(3, M, b, x)) return false;
     X = V3(x[0], x[1], x[2]);
     return true;
+}
+
+} // namespace lf
+
+namespace lf {
+
+static bool cholSolve(int n, std::vector<double>& A, std::vector<double>& b) {
+    for (int j = 0; j < n; j++) {
+        double s = A[j * n + j];
+        for (int k = 0; k < j; k++) s -= A[j * n + k] * A[j * n + k];
+        if (s <= 1e-12) return false;
+        double d = std::sqrt(s);
+        A[j * n + j] = d;
+        for (int i = j + 1; i < n; i++) {
+            double t = A[i * n + j];
+            for (int k = 0; k < j; k++) t -= A[i * n + k] * A[j * n + k];
+            A[i * n + j] = t / d;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        double s = b[i];
+        for (int k = 0; k < i; k++) s -= A[i * n + k] * b[k];
+        b[i] = s / A[i * n + i];
+    }
+    for (int i = n - 1; i >= 0; i--) {
+        double s = b[i];
+        for (int k = i + 1; k < n; k++) s -= A[k * n + i] * b[k];
+        b[i] = s / A[i * n + i];
+    }
+    return true;
+}
+
+static bool inv3(const double* a, double* o) {
+    double det = a[0] * (a[4] * a[8] - a[5] * a[7]) - a[1] * (a[3] * a[8] - a[5] * a[6]) + a[2] * (a[3] * a[7] - a[4] * a[6]);
+    if (std::fabs(det) < 1e-18) return false;
+    double id = 1.0 / det;
+    o[0] = (a[4] * a[8] - a[5] * a[7]) * id;
+    o[1] = (a[2] * a[7] - a[1] * a[8]) * id;
+    o[2] = (a[1] * a[5] - a[2] * a[4]) * id;
+    o[3] = (a[5] * a[6] - a[3] * a[8]) * id;
+    o[4] = (a[0] * a[8] - a[2] * a[6]) * id;
+    o[5] = (a[2] * a[3] - a[0] * a[5]) * id;
+    o[6] = (a[3] * a[7] - a[4] * a[6]) * id;
+    o[7] = (a[1] * a[6] - a[0] * a[7]) * id;
+    o[8] = (a[0] * a[4] - a[1] * a[3]) * id;
+    return true;
+}
+
+static double baCost(const Cam& K, const std::vector<Pose>& P, const std::vector<V3>& X, const std::vector<BAObs>& obs,
+                     const std::vector<BARot>& rots, double hub, double* rms) {
+    double c = 0, se = 0;
+    int n = 0;
+    for (const BAObs& o : obs) {
+        V3 Xc = P[o.cam].toCam(X[o.pt]);
+        double e;
+        if (Xc.z < 1e-4) e = 50;
+        else {
+            double du = K.fx * Xc.x / Xc.z + K.cx - o.u, dv = K.fy * Xc.y / Xc.z + K.cy - o.v;
+            e = std::sqrt(du * du + dv * dv);
+        }
+        c += e < hub ? e * e : 2 * hub * e - hub * hub;
+        se += std::min(e * e, 100.0);
+        n++;
+    }
+    for (const BARot& r : rots) {
+        M3 Rest = P[r.i].R * P[r.j].R.t();
+        V3 e = logSO3(r.Rij.t() * Rest);
+        c += dot(e, e) / (r.sigma * r.sigma);
+    }
+    if (rms) *rms = n ? std::sqrt(se / n) : 0;
+    return c;
+}
+
+BAResult bundleAdjust(const Cam& K, std::vector<Pose>& poses, const std::vector<uint8_t>& fixedPose, std::vector<V3>& pts,
+                      const std::vector<BAObs>& obs, const std::vector<BARot>& rots, int iters, double hub) {
+    BAResult res;
+    const int nc = (int)poses.size(), np = (int)pts.size();
+    std::vector<int> pidx(nc, -1);
+    int nfree = 0;
+    for (int i = 0; i < nc; i++) if (!fixedPose[i]) pidx[i] = nfree++;
+    const int N = 6 * nfree;
+    std::vector<std::vector<int>> ofPt(np);
+    for (int k = 0; k < (int)obs.size(); k++) ofPt[obs[k].pt].push_back(k);
+    double lambda = 1e-3;
+    double cost = baCost(K, poses, pts, obs, rots, hub, &res.rms0);
+    res.rms1 = res.rms0;
+    std::vector<double> Jp(obs.size() * 12), Jl(obs.size() * 6), E(obs.size() * 2), W(obs.size());
+    for (int it = 0; it < iters; it++) {
+        // производные и остатки
+        for (int k = 0; k < (int)obs.size(); k++) {
+            const BAObs& o = obs[k];
+            const Pose& P = poses[o.cam];
+            V3 Xc = P.toCam(pts[o.pt]);
+            if (Xc.z < 1e-4) { W[k] = 0; continue; }
+            double iz = 1.0 / Xc.z;
+            double du = K.fx * Xc.x * iz + K.cx - o.u, dv = K.fy * Xc.y * iz + K.cy - o.v;
+            double e = std::sqrt(du * du + dv * dv);
+            W[k] = e < hub ? 1.0 : hub / e;
+            E[k * 2] = du;
+            E[k * 2 + 1] = dv;
+            V3 au(K.fx * iz, 0, -K.fx * Xc.x * iz * iz), av(0, K.fy * iz, -K.fy * Xc.y * iz * iz);
+            V3 pu = cross(Xc, au), pv = cross(Xc, av);
+            double* jp = &Jp[k * 12];
+            double ju[6] = {pu.x, pu.y, pu.z, au.x, au.y, au.z}, jv[6] = {pv.x, pv.y, pv.z, av.x, av.y, av.z};
+            for (int a = 0; a < 6; a++) { jp[a] = ju[a]; jp[6 + a] = jv[a]; }
+            V3 lu = P.R.t() * au, lv = P.R.t() * av; // d e / d X = (d e / d Xc) R
+            double* jl = &Jl[k * 6];
+            jl[0] = lu.x; jl[1] = lu.y; jl[2] = lu.z; jl[3] = lv.x; jl[4] = lv.y; jl[5] = lv.z;
+        }
+        std::vector<double> H((size_t)N * N, 0.0), g(N, 0.0);
+        // привязка к гироскопу
+        for (const BARot& r : rots) {
+            M3 Rest = poses[r.i].R * poses[r.j].R.t();
+            V3 e = logSO3(r.Rij.t() * Rest);
+            double w = 1.0 / (r.sigma * r.sigma);
+            M3 Ji = Rest.t(), Jj = M3::I() * -1.0;
+            int ci = pidx[r.i], cj = pidx[r.j];
+            const M3* J[2] = {&Ji, &Jj};
+            int cc[2] = {ci, cj};
+            for (int a = 0; a < 2; a++) {
+                if (cc[a] < 0) continue;
+                for (int p = 0; p < 3; p++) {
+                    double gp = 0;
+                    for (int q = 0; q < 3; q++) gp += (*J[a])(q, p) * e[q];
+                    g[cc[a] * 6 + p] += w * gp;
+                    for (int b = 0; b < 2; b++) {
+                        if (cc[b] < 0) continue;
+                        for (int s = 0; s < 3; s++) {
+                            double h = 0;
+                            for (int q = 0; q < 3; q++) h += (*J[a])(q, p) * (*J[b])(q, s);
+                            H[(size_t)(cc[a] * 6 + p) * N + cc[b] * 6 + s] += w * h;
+                        }
+                    }
+                }
+            }
+        }
+        // кадры с кадрами напрямую
+        for (int k = 0; k < (int)obs.size(); k++) {
+            int c = pidx[obs[k].cam];
+            if (c < 0 || W[k] == 0) continue;
+            const double* jp = &Jp[k * 12];
+            for (int a = 0; a < 6; a++) {
+                g[c * 6 + a] += W[k] * (jp[a] * E[k * 2] + jp[6 + a] * E[k * 2 + 1]);
+                for (int b = 0; b < 6; b++)
+                    H[(size_t)(c * 6 + a) * N + c * 6 + b] += W[k] * (jp[a] * jp[b] + jp[6 + a] * jp[6 + b]);
+            }
+        }
+        // точки исключаем (дополнение Шура): точка решается отдельно через кадры
+        std::vector<double> Hinv(np * 9, 0.0), bl(np * 3, 0.0);
+        std::vector<uint8_t> okPt(np, 0);
+        for (int p = 0; p < np; p++) {
+            double Hl[9] = {0};
+            double b[3] = {0};
+            for (int k : ofPt[p]) {
+                if (W[k] == 0) continue;
+                const double* jl = &Jl[k * 6];
+                for (int a = 0; a < 3; a++) {
+                    b[a] += W[k] * (jl[a] * E[k * 2] + jl[3 + a] * E[k * 2 + 1]);
+                    for (int c = 0; c < 3; c++) Hl[a * 3 + c] += W[k] * (jl[a] * jl[c] + jl[3 + a] * jl[3 + c]);
+                }
+            }
+            for (int a = 0; a < 3; a++) Hl[a * 4] = Hl[a * 4] * (1 + lambda) + 1e-9;
+            if (!inv3(Hl, &Hinv[p * 9])) continue;
+            okPt[p] = 1;
+            for (int a = 0; a < 3; a++) bl[p * 3 + a] = b[a];
+            // Hpl[k] = W Jpᵀ Jl (6×3); S -= Hpl Hl⁻¹ Hplᵀ; g -= Hpl Hl⁻¹ b
+            std::vector<std::pair<int, std::array<double, 18>>> hp;
+            for (int k : ofPt[p]) {
+                int c = pidx[obs[k].cam];
+                if (c < 0 || W[k] == 0) continue;
+                std::array<double, 18> m{};
+                const double* jp = &Jp[k * 12];
+                const double* jl = &Jl[k * 6];
+                for (int a = 0; a < 6; a++)
+                    for (int s = 0; s < 3; s++) m[a * 3 + s] = W[k] * (jp[a] * jl[s] + jp[6 + a] * jl[3 + s]);
+                hp.emplace_back(c, m);
+            }
+            const double* Hi = &Hinv[p * 9];
+            for (auto& A : hp) {
+                double AH[18]; // A Hl⁻¹
+                for (int a = 0; a < 6; a++)
+                    for (int s = 0; s < 3; s++) {
+                        double v = 0;
+                        for (int q = 0; q < 3; q++) v += A.second[a * 3 + q] * Hi[q * 3 + s];
+                        AH[a * 3 + s] = v;
+                    }
+                for (int a = 0; a < 6; a++) {
+                    double v = 0;
+                    for (int q = 0; q < 3; q++) v += AH[a * 3 + q] * b[q];
+                    g[A.first * 6 + a] -= v;
+                }
+                for (auto& B : hp)
+                    for (int a = 0; a < 6; a++)
+                        for (int s = 0; s < 6; s++) {
+                            double v = 0;
+                            for (int q = 0; q < 3; q++) v += AH[a * 3 + q] * B.second[s * 3 + q];
+                            H[(size_t)(A.first * 6 + a) * N + B.first * 6 + s] -= v;
+                        }
+            }
+        }
+        for (int i = 0; i < N; i++) H[(size_t)i * N + i] = H[(size_t)i * N + i] * (1 + lambda) + 1e-9;
+        std::vector<double> dp(N);
+        for (int i = 0; i < N; i++) dp[i] = -g[i];
+        if (N > 0 && !cholSolve(N, H, dp)) { lambda *= 10; continue; }
+        // шаг для точек
+        std::vector<Pose> P2 = poses;
+        std::vector<V3> X2 = pts;
+        for (int i = 0; i < nc; i++) {
+            int c = pidx[i];
+            if (c < 0) continue;
+            V3 dphi(dp[c * 6], dp[c * 6 + 1], dp[c * 6 + 2]), dt(dp[c * 6 + 3], dp[c * 6 + 4], dp[c * 6 + 5]);
+            M3 dR = expSO3(dphi);
+            P2[i].R = orthonormalize(dR * poses[i].R);
+            P2[i].t = dR * poses[i].t + dt;
+        }
+        for (int p = 0; p < np; p++) {
+            if (!okPt[p]) continue;
+            double r[3] = {bl[p * 3], bl[p * 3 + 1], bl[p * 3 + 2]};
+            for (int k : ofPt[p]) {
+                int c = pidx[obs[k].cam];
+                if (c < 0 || W[k] == 0) continue;
+                const double* jp = &Jp[k * 12];
+                const double* jl = &Jl[k * 6];
+                for (int s = 0; s < 3; s++) {
+                    double v = 0;
+                    for (int a = 0; a < 6; a++) v += W[k] * (jp[a] * jl[s] + jp[6 + a] * jl[3 + s]) * dp[c * 6 + a];
+                    r[s] += v;
+                }
+            }
+            const double* Hi = &Hinv[p * 9];
+            X2[p] = pts[p] - V3(Hi[0] * r[0] + Hi[1] * r[1] + Hi[2] * r[2], Hi[3] * r[0] + Hi[4] * r[1] + Hi[5] * r[2],
+                                Hi[6] * r[0] + Hi[7] * r[1] + Hi[8] * r[2]);
+        }
+        double rms;
+        double c2 = baCost(K, P2, X2, obs, rots, hub, &rms);
+        res.iters = it + 1;
+        if (c2 < cost) {
+            poses = P2;
+            pts = X2;
+            bool small = cost - c2 < 1e-6 * cost;
+            cost = c2;
+            res.rms1 = rms;
+            lambda = std::max(1e-7, lambda / 3);
+            if (small) break;
+        } else {
+            lambda *= 10;
+        }
+    }
+    return res;
 }
 
 } // namespace lf

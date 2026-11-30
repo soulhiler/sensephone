@@ -1,6 +1,7 @@
 // Плотная глубина ключевого кадра по двум соседним (перебор плоскостей + полуглобальное сглаживание)
 // и сшивание карт глубины в объём (TSDF) с выделением поверхности.
 #pragma once
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -9,7 +10,7 @@
 namespace lf {
 
 struct DepthView {
-    ImgF gray;  // уменьшенная вдвое яркость
+    std::shared_ptr<const ImgF> gray;  // уменьшенная вдвое яркость (общая, не меняется)
     Cam K;      // калибровка для неё
     Pose P;     // мир → камера
 };
@@ -18,15 +19,16 @@ struct DenseParams {
     int nd = 64;           // сколько глубин перебирать
     int r = 2;             // окно сравнения (2r+1)²
     int P1 = 8, P2 = 40;   // штрафы сглаживания (в сотых долях стоимости)
-    float maxCost = 0.5f;  // 1 − корреляция в лучшей глубине не больше этого
+    float maxCost = 0.45f; // 1 − корреляция в лучшей глубине не больше этого
     float uniq = 0.96f;    // лучшая сумма меньше второй хотя бы на 4%
-    float minStd = 2.5f;   // ниже — участок без рисунка, глубину не верим
+    float minStd = 4.0f;   // ниже — участок без рисунка (или только шум матрицы), глубину не верим
     int threads = 4;
 };
 
 struct DenseStats {
     int valid = 0;
     double ms = 0, msCost = 0, msSgm = 0;
+    int rejected = 0;   // отброшено проверкой по каждой опоре
 };
 
 bool computeDepth(const DepthView& ref, const std::vector<const DepthView*>& src, float dmin, float dmax,
@@ -60,6 +62,8 @@ private:
 };
 
 bool writePlyMesh(const Mesh& m, const std::string& path);
+// убрать оторванные куски: меньше minVerts вершин или меньше доли от самого большого куска
+void removeSmallPieces(Mesh& m, int minVerts, double fracOfLargest);
 bool writePlyPoints(const std::vector<float>& xyzrgb, const std::string& path); // по 6 чисел, цвет 0..1
 
 } // namespace lf

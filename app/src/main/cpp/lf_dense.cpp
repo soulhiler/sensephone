@@ -12,7 +12,7 @@ static double nowMs() {
 bool computeDepth(const DepthView& ref, const std::vector<const DepthView*>& src, float dmin, float dmax,
                   const DenseParams& prm, ImgF& depth, DenseStats& st) {
     const double t0 = nowMs();
-    const int w = ref.gray.w, h = ref.gray.h, N = w * h, nd = prm.nd, r = prm.r;
+    const int w = ref.gray->w, h = ref.gray->h, N = w * h, nd = prm.nd, r = prm.r;
     depth.alloc(w, h);
     st = DenseStats();
     if (src.empty() || dmin <= 0 || dmax <= dmin * 1.05f) return false;
@@ -20,8 +20,8 @@ bool computeDepth(const DepthView& ref, const std::vector<const DepthView*>& src
 
     // окрестности опорного кадра: среднее и разброс яркости
     std::vector<float> tmp, S1(N), S2(N), I2(N);
-    for (int i = 0; i < N; i++) I2[i] = ref.gray.d[i] * ref.gray.d[i];
-    boxSum(ref.gray.d.data(), S1.data(), w, h, r, tmp);
+    for (int i = 0; i < N; i++) I2[i] = ref.gray->d[i] * ref.gray->d[i];
+    boxSum(ref.gray->d.data(), S1.data(), w, h, r, tmp);
     boxSum(I2.data(), S2.data(), w, h, r, tmp);
     std::vector<float> mr(N), vr(N);
     std::vector<uint8_t> okRef(N, 0);
@@ -40,7 +40,7 @@ bool computeDepth(const DepthView& ref, const std::vector<const DepthView*>& src
     parallelFor(nd, prm.threads, [&](int k0, int k1) {
         std::vector<float> W(N), W2(N), RW(N), SW(N), SW2(N), SRW(N), csum(N), tmpl;
         std::vector<uint8_t> ccnt(N), bad(N);
-        const float* Ir = ref.gray.d.data();
+        const float* Ir = ref.gray->d.data();
         for (int k = k0; k < k1; k++) {
             const float idk = id0 + step * k;
             std::fill(csum.begin(), csum.end(), 0.f);
@@ -57,7 +57,7 @@ bool computeDepth(const DepthView& ref, const std::vector<const DepthView*>& src
                 const M3 Hd = Ks * A * KrInv;
                 float H[9];
                 for (int q = 0; q < 9; q++) H[q] = (float)Hd.m[q];
-                const ImgF& Is = s->gray;
+                const ImgF& Is = *s->gray;
                 const int sw = Is.w;
                 // отступ от края источника: окно сравнения должно целиком лежать в кадре
                 const float lo = (float)(r + 1), hix = (float)(Is.w - 2 - r), hiy = (float)(Is.h - 2 - r);
@@ -170,6 +170,55 @@ bool computeDepth(const DepthView& ref, const std::vector<const DepthView*>& src
         float idv = id0 + step * (b + std::max(-0.5f, std::min(0.5f, off)));
         if (idv > 0) raw.d[i] = 1.f / idv;
     }
+    // проверка по каждой опоре отдельно: окно должно совпасть с обеими (блики и перекрытия совпадают только с одной)
+    {
+        struct SrcH { M3 M0; V3 m1; const ImgF* img; };
+        std::vector<SrcH> sh;
+        for (const DepthView* s : src) {
+            M3 Rsr = s->P.R * ref.P.R.t();
+            V3 tsr = s->P.t - Rsr * ref.P.t;
+            const M3 Ks = M3::rows(s->K.fx, 0, s->K.cx, 0, s->K.fy, s->K.cy, 0, 0, 1);
+            sh.push_back({Ks * Rsr * KrInv, Ks * tsr, s->gray.get()});
+        }
+        const ImgF& Ir = *ref.gray;
+        int rejected = 0;
+        for (int y = r; y < h - r; y++)
+            for (int x = r; x < w - r; x++) {
+                float& z = raw.d[(size_t)y * w + x];
+                if (z <= 0) continue;
+                const float idz = 1.f / z;
+                int seen = 0, good = 0;
+                float best = -1;
+                for (const SrcH& q : sh) {
+                    float H[9];
+                    for (int k = 0; k < 9; k++) H[k] = (float)q.M0.m[k];
+                    H[2] += (float)(q.m1.x * idz);
+                    H[5] += (float)(q.m1.y * idz);
+                    H[8] += (float)(q.m1.z * idz);
+                    double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
+                    bool in = true;
+                    for (int dy = -r; dy <= r && in; dy++)
+                        for (int dx = -r; dx <= r; dx++) {
+                            float X = (float)(x + dx), Y = (float)(y + dy);
+                            float pz = H[6] * X + H[7] * Y + H[8];
+                            if (pz <= 1e-6f) { in = false; break; }
+                            float qx = (H[0] * X + H[1] * Y + H[2]) / pz, qy = (H[3] * X + H[4] * Y + H[5]) / pz;
+                            if (!insideB(*q.img, qx, qy)) { in = false; break; }
+                            double a = Ir.at(x + dx, y + dy), b = bilinear(*q.img, qx, qy);
+                            sa += a; sb += b; saa += a * a; sbb += b * b; sab += a * b;
+                        }
+                    if (!in) continue;
+                    seen++;
+                    double va = saa / area - (sa / area) * (sa / area), vb = sbb / area - (sb / area) * (sb / area);
+                    double zn = (va > 1e-6 && vb > 1e-6) ? (sab / area - (sa / area) * (sb / area)) / std::sqrt(va * vb) : 0;
+                    best = std::max(best, (float)zn);
+                    if (zn > 0.55) good++;
+                }
+                bool keep = (seen >= 2 && good == seen) || (seen == 1 && good == 1 && best > 0.75f);
+                if (!keep) { z = 0; rejected++; }
+            }
+        st.rejected = rejected;
+    }
     // чистка: медиана 3×3 и удаление одиночных точек
     int valid = 0;
     for (int y = 1; y < h - 1; y++)
@@ -183,7 +232,7 @@ bool computeDepth(const DepthView& ref, const std::vector<const DepthView*>& src
                     float v = raw.at(x + dx, y + dy);
                     if (v > 0) nb[n++] = v;
                 }
-            if (n < 6) continue;
+            if (n < 7) continue;
             std::nth_element(nb, nb + n / 2, nb + n);
             float med = nb[n / 2];
             if (std::fabs(c - med) > 0.02f * med) continue;
@@ -341,6 +390,44 @@ void Volume::extract(Mesh& out, int minW) const {
                         emit(cell(x - 1, y - 1, z), cell(x, y - 1, z), cell(x, y, z), cell(x - 1, y, z), V3(0, 0, tsdf_[i1] - f0));
                 }
             }
+}
+
+void removeSmallPieces(Mesh& m, int minVerts, double fracOfLargest) {
+    const int nv = m.nv(), nf = m.nf();
+    if (nv == 0) return;
+    std::vector<int> par(nv);
+    for (int i = 0; i < nv; i++) par[i] = i;
+    auto find = [&](int a) {
+        while (par[a] != a) { par[a] = par[par[a]]; a = par[a]; }
+        return a;
+    };
+    for (int t = 0; t < nf; t++) {
+        int a = find((int)m.f[t * 3]), b = find((int)m.f[t * 3 + 1]), c = find((int)m.f[t * 3 + 2]);
+        par[b] = a;
+        par[find(c)] = a;
+    }
+    std::vector<int> cnt(nv, 0);
+    for (int i = 0; i < nv; i++) cnt[find(i)]++;
+    int largest = 0;
+    for (int c : cnt) largest = std::max(largest, c);
+    const int thr = std::max(minVerts, (int)(fracOfLargest * largest));
+    std::vector<int> remap(nv, -1);
+    std::vector<float> v2;
+    v2.reserve(m.v.size());
+    for (int i = 0; i < nv; i++) {
+        if (cnt[find(i)] < thr) continue;
+        remap[i] = (int)(v2.size() / 9);
+        v2.insert(v2.end(), m.v.begin() + (size_t)i * 9, m.v.begin() + (size_t)i * 9 + 9);
+    }
+    std::vector<uint32_t> f2;
+    f2.reserve(m.f.size());
+    for (int t = 0; t < nf; t++) {
+        int a = remap[m.f[t * 3]], b = remap[m.f[t * 3 + 1]], c = remap[m.f[t * 3 + 2]];
+        if (a < 0 || b < 0 || c < 0) continue;
+        f2.push_back((uint32_t)a); f2.push_back((uint32_t)b); f2.push_back((uint32_t)c);
+    }
+    m.v.swap(v2);
+    m.f.swap(f2);
 }
 
 bool writePlyMesh(const Mesh& m, const std::string& path) {

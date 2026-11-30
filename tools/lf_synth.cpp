@@ -140,6 +140,7 @@ int main(int argc, char** argv) {
 
     std::vector<uint8_t> Y(W * Hh), U(W * Hh / 4), Vv(W * Hh / 4);
     Rng noise(7);
+    const double noiseAmp = std::getenv("LF_NOISE") ? atof(std::getenv("LF_NOISE")) : 3.0;
     int nf = (int)(T * 30);
     int gyroIdx = 0;
     std::vector<std::pair<double, V3>> gtC;
@@ -175,7 +176,7 @@ int main(int argc, char** argv) {
                     acc += col;
                 }
                 acc = acc * 0.25;
-                double yy = 255 * (0.299 * acc.x + 0.587 * acc.y + 0.114 * acc.z) + (noise.uni() - 0.5) * 3;
+                double yy = 255 * (0.299 * acc.x + 0.587 * acc.y + 0.114 * acc.z) + (noise.uni() - 0.5) * noiseAmp;
                 Y[y * W + x] = (uint8_t)std::max(0.0, std::min(255.0, yy));
                 if ((x & 1) == 0 && (y & 1) == 0) {
                     double r = 255 * acc.x, g = 255 * acc.y, b = 255 * acc.z, l = 0.299 * r + 0.587 * g + 0.114 * b;

@@ -80,16 +80,18 @@ private:
         int64_t t = 0;
         Pose P;
         double medDepth = 0;
-        std::shared_ptr<DepthView> dv;
+        std::shared_ptr<const ImgF> half;            // уменьшенная яркость для глубины
         std::shared_ptr<std::vector<uint8_t>> rgb;
+        M3 gyroPrev;                                 // поворот от прошлого ключевого кадра по гироскопу (оси камеры)
+        bool gyroOk = false;
         std::shared_ptr<Pyr> pyr;                    // полная пирамида — только у последних, для возврата после потери
         std::vector<std::pair<int, P2>> mpObs;
     };
     struct Job {
         int kf = 0;
-        std::shared_ptr<DepthView> ref;
+        DepthView ref;                               // положения скопированы: связка может их потом уточнить
         std::shared_ptr<std::vector<uint8_t>> rgb;
-        std::vector<std::shared_ptr<DepthView>> src;
+        std::vector<DepthView> src;
         double medDepth = 0;
         int64_t t = 0;
     };
@@ -134,6 +136,8 @@ private:
     void trackPose(FrameData& f, const Pyr& pyr, const M3& Rc, double dt);
     void relocalize(FrameData& f, const Pyr& pyr);
     void makeKeyframe(FrameData& f, const Pyr& pyr);
+    void localBA();
+    void dispatchDepth(int kfIndex);
     double medianDepthNow();
 
     // поток построения

@@ -39,3 +39,25 @@ struct RayAcc {
 };
 
 } // namespace lf
+
+namespace lf {
+
+// Совместное уточнение положений нескольких ключевых кадров и точек (связка, «bundle adjustment»),
+// плюс мягкая привязка поворотов между соседними кадрами к гироскопу.
+struct BAObs {
+    int cam, pt;
+    double u, v;
+};
+struct BARot {
+    int i, j;   // кадры
+    M3 Rij;     // поворот камеры j в осях камеры i (по гироскопу)
+    double sigma; // рад
+};
+struct BAResult {
+    double rms0 = 0, rms1 = 0;
+    int iters = 0;
+};
+BAResult bundleAdjust(const Cam& K, std::vector<Pose>& poses, const std::vector<uint8_t>& fixedPose, std::vector<V3>& pts,
+                      const std::vector<BAObs>& obs, const std::vector<BARot>& rots, int iters, double huberPx);
+
+} // namespace lf

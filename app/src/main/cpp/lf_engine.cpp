@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstdarg>
+#include <cstdlib>
 
 namespace lf {
 
@@ -272,9 +273,7 @@ void Engine::startKF0(FrameData& f, const Pyr& pyr) {
     KeyFrame k;
     k.id = 0;
     k.t = f.t;
-    k.dv = std::make_shared<DepthView>();
-    k.dv->gray = pyr.lv[1];
-    k.dv->K = Kh_;
+    k.half = std::make_shared<const ImgF>(pyr.lv[1]);
     k.rgb = std::make_shared<std::vector<uint8_t>>(f.rgbHalf);
     kfs_.push_back(k);
     for (const P2& p : pts) {
@@ -305,41 +304,27 @@ bool Engine::tryInit(FrameData& f, const Pyr& pyr) {
     }
     const int n = (int)x0.size();
     if (n < 40) return false;
-    int bestA = -1, bestCnt = 0, cntAnalytic = -1;
-    V3 bestC;
-    std::vector<uint8_t> bestInl;
-    double parAnalytic = 0;
-    for (int a = 0; a < 4; a++) {
-        M3 R = Pcd_[a] * Rdev0_ * Pcd_[a].t();
-        std::vector<double> par(n);
-        for (int i = 0; i < n; i++)
-            par[i] = std::acos(std::max(-1.0, std::min(1.0, dot(normalized(x0[i]), normalized(R * xk[i]))))) * DEG;
-        double mp = medianOf(par);
-        if (a == axis_) parAnalytic = mp;
-        if (mp < 1.6) continue;
-        V3 C;
-        std::vector<uint8_t> inl;
-        if (!initTwoView(K_, R, x0, xk, C, inl, 1.5, rng_)) continue;
-        int cnt = 0;
-        for (uint8_t v : inl) cnt += v;
-        if (a == axis_) cntAnalytic = cnt;
-        if (cnt > bestCnt) { bestCnt = cnt; bestA = a; bestC = C; bestInl = inl; }
-    }
+    // Оси гироскопа — строго по углу установки матрицы. Подбор «лучших» осей по точкам ошибался:
+    // при неверных осях кажущийся сдвиг больше, и выбор уходил к ним (съёмка весов, 30.11.2026).
+    const int bestA = axis_;
+    const M3 Ra = Pcd_[bestA] * Rdev0_ * Pcd_[bestA].t();
+    std::vector<double> par(n);
+    for (int i = 0; i < n; i++)
+        par[i] = std::acos(std::max(-1.0, std::min(1.0, dot(normalized(x0[i]), normalized(Ra * xk[i]))))) * DEG;
+    const double parAnalytic = medianOf(par);
     {
         std::lock_guard<std::mutex> l(sm_);
         st_.initParallax = parAnalytic;
     }
-    if (bestA < 0) return false;
+    if (parAnalytic < 2.0) return false;
     initTries_++;
-    if (cntAnalytic >= 0 && cntAnalytic >= 0.9 * bestCnt && bestA != axis_) {
-        // своя ориентация почти так же хороша — берём её
-        M3 R = Pcd_[axis_] * Rdev0_ * Pcd_[axis_].t();
-        V3 C;
-        std::vector<uint8_t> inl;
-        if (initTwoView(K_, R, x0, xk, C, inl, 1.5, rng_)) { bestA = axis_; bestC = C; bestInl = inl; bestCnt = cntAnalytic; }
-    }
+    V3 bestC;
+    std::vector<uint8_t> bestInl;
+    if (!initTwoView(K_, Ra, x0, xk, bestC, bestInl, 1.5, rng_)) return false;
+    int bestCnt = 0;
+    for (uint8_t v : bestInl) bestCnt += v;
     if (bestCnt < std::max(30, (int)(0.55 * n))) {
-        logf("проба начала: согласных %d из %d (оси %d) — мало", bestCnt, n, bestA);
+        logf("проба начала: согласных %d из %d — мало", bestCnt, n);
         return false;
     }
     const M3 R = Pcd_[bestA] * Rdev0_ * Pcd_[bestA].t();
@@ -408,8 +393,10 @@ bool Engine::tryInit(FrameData& f, const Pyr& pyr) {
     volC_ = V3(0, 0, focus + 0.2 * volSide_);
     state_ = 2;
     framesSinceKF_ = 10;
-    logf("НАЧАЛО: оси %d (своя %d), согласных %d из %d, точек %d, параллакс %.1f°, глубина центра %.3f → масштаб по фокусу %.3f м, сдвиг %.3f м, объём %.2f м",
-         bestA, (int)(cfg_.sensorOrientation / 90) % 4, bestCnt, n, (int)good.size(), parAnalytic, med, focus, norm(C), volSide_);
+    logf("НАЧАЛО: оси %d, согласных %d из %d, точек %d, параллакс %.1f°, глубина центра %.3f → масштаб по фокусу %.3f м, сдвиг %.3f м, объём %.2f м",
+         bestA, bestCnt, n, (int)good.size(), parAnalytic, med, focus, norm(C), volSide_);
+    // наблюдения первого кадра — для связки
+    for (const Track& tr : tracks_) if (tr.mp >= 0) kfs_[0].mpObs.emplace_back(tr.mp, tr.pa);
     traj_.emplace_back(kfs_[0].t, kfs_[0].P);
     traj_.emplace_back(f.t, cur_);
     makeKeyframe(f, pyr);
@@ -477,8 +464,9 @@ void Engine::trackPose(FrameData& f, const Pyr& pyr, const M3& Rc, double dt) {
     double dC = norm(Cn - last.P.center());
     double dA = angleOf(P.R * last.P.R.t()) * DEG;
     double md = medianDepthNow();
+    bool moved = dC > 0.025 * md || dA > 4;
     bool need = framesSinceKF_ >= 3 &&
-                (nMap < 0.6 * mapAtKF_ || nMap < 80 || dC > 0.08 * md || dA > 12 || tracks_.size() < 150);
+                (nMap < 40 || dC > 0.08 * md || dA > 12 || (moved && (nMap < 0.6 * mapAtKF_ || nMap < 80 || tracks_.size() < 150)));
     if (need) makeKeyframe(f, pyr);
 }
 
@@ -546,14 +534,7 @@ void Engine::makeKeyframe(FrameData& f, const Pyr& pyr) {
     for (const Track& tr : tracks_) {
         if (tr.mp < 0) continue;
         MapPt& m = mps_[tr.mp];
-        m.acc.add(Ck, Rwc * K_.ray(tr.p.x, tr.p.y));
-        if (m.acc.n >= 3) {
-            V3 X;
-            if (m.acc.solve(X)) {
-                Obs o{X, tr.p.x, tr.p.y};
-                if (cur_.toCam(X).z > 0 && reprojErr(K_, cur_, o) < 2.0) m.X = X;
-            }
-        }
+        m.acc.add(Ck, Rwc * K_.ray(tr.p.x, tr.p.y)); // только счёт наблюдений; точку уточняет связка
     }
     // новые точки из кандидатов
     const int hw = cfg_.w / 2, hh = cfg_.h / 2;
@@ -606,67 +587,128 @@ void Engine::makeKeyframe(FrameData& f, const Pyr& pyr) {
         tr.pa = p;
         tracks_.push_back(tr);
     }
-    k.dv = std::make_shared<DepthView>();
-    k.dv->gray = pyr.lv[1];
-    k.dv->K = Kh_;
-    k.dv->P = cur_;
+    k.half = std::make_shared<const ImgF>(pyr.lv[1]);
     k.rgb = std::make_shared<std::vector<uint8_t>>(f.rgbHalf);
     k.pyr = std::make_shared<Pyr>(pyr);
     k.medDepth = medianDepthNow();
     for (const Track& tr : tracks_) if (tr.mp >= 0) k.mpObs.emplace_back(tr.mp, tr.p);
+    if (!kfs_.empty()) {
+        bool gap = false;
+        M3 Rd = gyroBetween(kfs_.back().t, k.t, &gap);
+        k.gyroOk = !gap;
+        k.gyroPrev = Pcd_[axis_] * Rd * Pcd_[axis_].t();
+    }
     // старым кадрам большие данные больше не нужны
     for (int i = (int)kfs_.size() - 1; i >= 0; i--) {
         int age = (int)kfs_.size() - i;
         if (age >= 2) kfs_[i].pyr.reset();
-        if (age >= 40) { kfs_[i].dv.reset(); kfs_[i].rgb.reset(); }
-    }
-    // задание на глубину: два прошлых кадра с подходящим разносом
-    Job j;
-    j.kf = k.id;
-    j.ref = k.dv;
-    j.rgb = k.rgb;
-    j.medDepth = k.medDepth;
-    j.t = f.t;
-    struct Cnd { double score; int i; };
-    std::vector<Cnd> cnd;
-    V3 zk = Rwc * V3(0, 0, 1);
-    for (int i = (int)kfs_.size() - 1; i >= 0 && i >= (int)kfs_.size() - 40; i--) {
-        const KeyFrame& o = kfs_[i];
-        if (!o.dv) continue;
-        double ratio = norm(Ck - o.P.center()) / std::max(1e-6, k.medDepth);
-        double ang = std::acos(std::max(-1.0, std::min(1.0, dot(zk, o.P.R.t() * V3(0, 0, 1))))) * DEG;
-        if (ratio >= 0.03 && ratio <= 0.3 && ang < 35) cnd.push_back({std::fabs(ratio - 0.10), i});
-    }
-    std::sort(cnd.begin(), cnd.end(), [](const Cnd& a, const Cnd& b) { return a.score < b.score; });
-    if (!cnd.empty()) {
-        j.src.push_back(kfs_[cnd[0].i].dv);
-        V3 c0 = kfs_[cnd[0].i].P.center();
-        for (size_t q = 1; q < cnd.size(); q++)
-            if (norm(kfs_[cnd[q].i].P.center() - c0) > 0.03 * k.medDepth) { j.src.push_back(kfs_[cnd[q].i].dv); break; }
+        if (age >= 40) { kfs_[i].half.reset(); kfs_[i].rgb.reset(); }
     }
     int nMap = 0;
     for (const Track& tr : tracks_) nMap += tr.mp >= 0;
-    logf("ключевой %d: t=%.3f центр (%.3f %.3f %.3f) точек карты в кадре %d, новых %d, кандидатов %d, глубина %.3f, опор для глубины %d",
-         k.id, (f.t - kf0T_) * 1e-9, Ck.x, Ck.y, Ck.z, nMap, born, (int)pts.size(), k.medDepth, (int)j.src.size());
+    logf("ключевой %d: t=%.3f центр (%.3f %.3f %.3f) точек карты в кадре %d, новых %d, кандидатов %d, глубина %.3f",
+         k.id, (f.t - kf0T_) * 1e-9, Ck.x, Ck.y, Ck.z, nMap, born, (int)pts.size(), k.medDepth);
     kfs_.push_back(std::move(k));
     framesSinceKF_ = 0;
     mapAtKF_ = nMap;
+    localBA();
+    dispatchDepth((int)kfs_.size() - 1);
     {
         std::lock_guard<std::mutex> l(sm_);
         int ok = 0;
         for (const MapPt& m : mps_) ok += m.ok && m.acc.n >= 2;
         st_.mapPoints = ok;
     }
-    if (!j.src.empty()) {
-        if (cfg_.sync) {
-            runJob(j);
-        } else {
-            {
-                std::lock_guard<std::mutex> l(jm_);
-                jobs_.push_back(std::move(j));
-            }
-            jcv_.notify_one();
+}
+
+// Связка по последним ключевым кадрам: уточняет их положения и точки, повороты держит у гироскопа.
+// Два старших кадра окна закреплены — так не плывут ни начало координат, ни масштаб.
+void Engine::localBA() {
+    const int n = (int)kfs_.size();
+    if (n < 4 || std::getenv("LF_NOBA")) return;
+    const int w0 = std::max(0, n - 8);
+    std::vector<Pose> poses;
+    std::vector<uint8_t> fixedP;
+    for (int i = w0; i < n; i++) {
+        poses.push_back(kfs_[i].P);
+        fixedP.push_back(i < w0 + 2 ? 1 : 0);
+    }
+    std::vector<int> local(mps_.size(), -1), count(mps_.size(), 0);
+    for (int i = w0; i < n; i++)
+        for (const auto& o : kfs_[i].mpObs) if (mps_[o.first].ok) count[o.first]++;
+    std::vector<V3> pts;
+    std::vector<int> global;
+    std::vector<BAObs> obs;
+    for (int i = w0; i < n; i++)
+        for (const auto& o : kfs_[i].mpObs) {
+            int g = o.first;
+            if (!mps_[g].ok || count[g] < 2) continue;
+            if (local[g] < 0) { local[g] = (int)pts.size(); pts.push_back(mps_[g].X); global.push_back(g); }
+            obs.push_back({i - w0, local[g], o.second.x, o.second.y});
         }
+    std::vector<BARot> rots;
+    for (int i = w0 + 1; i < n; i++)
+        if (kfs_[i].gyroOk) rots.push_back({i - 1 - w0, i - w0, kfs_[i].gyroPrev, 0.6 * M_PI / 180});
+    if (pts.size() < 20) return;
+    BAResult r = bundleAdjust(K_, poses, fixedP, pts, obs, rots, 6, 2.0);
+    for (int i = w0; i < n; i++) kfs_[i].P = poses[i - w0];
+    for (size_t q = 0; q < pts.size(); q++) {
+        // точка, ушедшая за камеру или дальше разумного, — выброс
+        MapPt& m = mps_[global[q]];
+        V3 Xc = kfs_.back().P.toCam(pts[q]);
+        if (Xc.z <= 0.01 || Xc.z > 30 * std::max(0.05, kfs_.back().medDepth)) m.ok = false;
+        else m.X = pts[q];
+    }
+    cur_ = kfs_.back().P;
+    logf("связка: кадры %d–%d, точек %d, наблюдений %d, ошибка %.2f → %.2f пкс за %d шагов", w0, n - 1, (int)pts.size(),
+         (int)obs.size(), r.rms0, r.rms1, r.iters);
+}
+
+void Engine::dispatchDepth(int ki) {
+    const KeyFrame& k = kfs_[ki];
+    if (!k.half) return;
+    Job j;
+    j.kf = k.id;
+    j.ref.gray = k.half;
+    j.ref.K = Kh_;
+    j.ref.P = k.P;
+    j.rgb = k.rgb;
+    j.medDepth = k.medDepth;
+    j.t = k.t;
+    const V3 Ck = k.P.center();
+    const V3 zk = k.P.R.t() * V3(0, 0, 1);
+    struct Cnd { double score; int i; };
+    std::vector<Cnd> cnd;
+    for (int i = ki - 1; i >= 0 && i >= ki - 40; i--) {
+        const KeyFrame& o = kfs_[i];
+        if (!o.half) continue;
+        double ratio = norm(Ck - o.P.center()) / std::max(1e-6, k.medDepth);
+        double ang = std::acos(std::max(-1.0, std::min(1.0, dot(zk, o.P.R.t() * V3(0, 0, 1))))) * DEG;
+        if (ratio >= 0.03 && ratio <= 0.3 && ang < 35) cnd.push_back({std::fabs(ratio - 0.10), i});
+    }
+    std::sort(cnd.begin(), cnd.end(), [](const Cnd& a, const Cnd& b) { return a.score < b.score; });
+    auto add = [&](int i) {
+        DepthView d;
+        d.gray = kfs_[i].half;
+        d.K = Kh_;
+        d.P = kfs_[i].P;
+        j.src.push_back(d);
+    };
+    if (!cnd.empty()) {
+        add(cnd[0].i);
+        V3 c0 = kfs_[cnd[0].i].P.center();
+        for (size_t q = 1; q < cnd.size(); q++)
+            if (norm(kfs_[cnd[q].i].P.center() - c0) > 0.03 * k.medDepth) { add(cnd[q].i); break; }
+    }
+    if (j.src.empty()) return;
+    if (cfg_.sync) {
+        runJob(j);
+    } else {
+        {
+            std::lock_guard<std::mutex> l(jm_);
+            jobs_.push_back(std::move(j));
+        }
+        jcv_.notify_one();
     }
 }
 
@@ -701,7 +743,7 @@ void Engine::runJob(Job& j) {
     float dmin = 1e9f, dmax = 0;
     for (int c = 0; c < 8; c++) {
         V3 X = vol_.org + V3((c & 1) ? 1 : 0, (c & 2) ? 1 : 0, (c & 4) ? 1 : 0) * (vol_.vox * vol_.N);
-        float z = (float)j.ref->P.toCam(X).z;
+        float z = (float)j.ref.P.toCam(X).z;
         dmin = std::min(dmin, z);
         dmax = std::max(dmax, z);
     }
@@ -709,21 +751,21 @@ void Engine::runJob(Job& j) {
     dmax = std::min(dmax, (float)(4 * j.medDepth));
     if (dmax <= dmin * 1.1f) return;
     std::vector<const DepthView*> src;
-    for (auto& s : j.src) src.push_back(s.get());
+    for (auto& s : j.src) src.push_back(&s);
     ImgF depth;
     DenseStats ds;
     DenseParams prm;
     prm.threads = cfg_.threads;
-    bool ok = computeDepth(*j.ref, src, dmin, dmax, prm, depth, ds);
+    bool ok = computeDepth(j.ref, src, dmin, dmax, prm, depth, ds);
     const double t1 = nowMs();
     if (ok && ds.valid > 200) {
         float trunc = std::max(4 * vol_.vox, 0.015f * (float)j.medDepth);
-        vol_.integrate(depth, *j.rgb, j.ref->K, j.ref->P, trunc, cfg_.threads);
+        vol_.integrate(depth, *j.rgb, j.ref.K, j.ref.P, trunc, cfg_.threads);
         depthMaps_++;
     }
     const double t2 = nowMs();
-    logf("глубина кадра %d: опор %d, диапазон %.3f–%.3f м, верных точек %d, %.0f мс (сравнение %.0f, сглаживание %.0f), сшивание %.0f мс",
-         j.kf, (int)src.size(), dmin, dmax, ds.valid, t1 - t0, ds.msCost, ds.msSgm, t2 - t1);
+    logf("глубина кадра %d: опор %d, диапазон %.3f–%.3f м, верных точек %d (отброшено проверкой %d), %.0f мс (сравнение %.0f, сглаживание %.0f), сшивание %.0f мс",
+         j.kf, (int)src.size(), dmin, dmax, ds.valid, ds.rejected, t1 - t0, ds.msCost, ds.msSgm, t2 - t1);
     if (cfg_.saveKF && !cfg_.workDir.empty()) {
         char name[256];
         const int w = depth.w, h = depth.h;
@@ -751,8 +793,8 @@ void Engine::runJob(Job& j) {
         { struct stat sb; fresh = stat(csv.c_str(), &sb) != 0; }
         if (FILE* fp = std::fopen(csv.c_str(), "a")) {
             if (fresh) std::fprintf(fp, "id,t_ns,fx,fy,cx,cy,r00,r01,r02,r10,r11,r12,r20,r21,r22,t0,t1,t2,depth_px,depth_ms\n");
-            const Pose& P = j.ref->P;
-            const Cam& K = j.ref->K;
+            const Pose& P = j.ref.P;
+            const Cam& K = j.ref.K;
             std::fprintf(fp, "%d,%lld,%.4f,%.4f,%.4f,%.4f", j.kf, (long long)j.t, K.fx, K.fy, K.cx, K.cy);
             for (int q = 0; q < 9; q++) std::fprintf(fp, ",%.8f", P.R.m[q]);
             std::fprintf(fp, ",%.6f,%.6f,%.6f,%d,%.0f\n", P.t.x, P.t.y, P.t.z, ds.valid, t1 - t0);
@@ -766,7 +808,7 @@ void Engine::runJob(Job& j) {
         st_.depthMaps = depthMaps_;
     }
     sinceMesh_++;
-    if (sinceMesh_ >= 2 || nowMs() - lastMeshMs_ > 1500) publishMesh(2);
+    if (sinceMesh_ >= 2 || nowMs() - lastMeshMs_ > 1500) publishMesh(3);
 }
 
 void Engine::publishMesh(int minW) {
@@ -774,6 +816,7 @@ void Engine::publishMesh(int minW) {
     const double t0 = nowMs();
     Mesh m;
     vol_.extract(m, minW);
+    removeSmallPieces(m, 300, 0.03);
     const double ms = nowMs() - t0;
     lastMeshMs_ = nowMs();
     sinceMesh_ = 0;
@@ -853,7 +896,20 @@ std::string Engine::finish() {
             if (map_.joinable()) map_.join();
         }
         finished_ = true;
-        publishMesh(depthMaps_ >= 6 ? 2 : 1);
+        publishMesh(depthMaps_ >= 6 ? 3 : 1);
+        // проверка осей гироскопа по готовой съёмке: повороты между ключевыми кадрами по картинке и по гироскопу
+        std::vector<double> err[4];
+        const M3 Pa = Pcd_[axis_];
+        for (size_t i = 1; i < kfs_.size(); i++) {
+            if (!kfs_[i].gyroOk) continue;
+            M3 Rv = kfs_[i - 1].P.R * kfs_[i].P.R.t();
+            if (angleOf(Rv) < 1.5 * M_PI / 180) continue;
+            M3 Rd = Pa.t() * kfs_[i].gyroPrev * Pa;
+            for (int a = 0; a < 4; a++) err[a].push_back(angleOf(Rv.t() * (Pcd_[a] * Rd * Pcd_[a].t())) * DEG);
+        }
+        if (!err[0].empty())
+            logf("проверка осей гироскопа (расхождение с картинкой, медиана): 0° %.2f, 90° %.2f, 180° %.2f, 270° %.2f — взяты %d°",
+                 medianOf(err[0]), medianOf(err[1]), medianOf(err[2]), medianOf(err[3]), axis_ * 90);
     }
     Status s = status();
     std::string saved;
