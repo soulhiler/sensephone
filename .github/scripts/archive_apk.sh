@@ -12,7 +12,12 @@ name="scan3d-$ver-$short.apk"
 if ! gh release view "$tag" >/dev/null 2>&1; then
   notes=$(awk -v v="## $ver " 'index($0, v) == 1 {on = 1; next} /^## / {on = 0} on' CHANGELOG.md 2>/dev/null || true)
   [ -n "$notes" ] || notes="Scan3D $ver"
-  gh release create "$tag" --target "$sha" --title "Scan3D $ver" --notes "$notes" --latest=false || gh release view "$tag" >/dev/null
+  # метка — на текущий коммит (служебному ключу GitHub нельзя ставить метки на старые коммиты);
+  # коммит, из которого собран APK, — в имени файла
+  notes="$notes
+
+Коммит сборки — 7 знаков в имени файла."
+  gh release create "$tag" --target "$(git rev-parse HEAD)" --title "Scan3D $ver" --notes "$notes" --latest=false || gh release view "$tag" >/dev/null
 fi
 if gh release view "$tag" --json assets -q '.assets[].name' | grep -qx "$name"; then
   echo "уже сохранено: $tag/$name"
