@@ -1,6 +1,8 @@
 package ra.scan3d.probe;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.PendingIntent;
 import android.content.ContentUris;
 import android.content.ContentValues;
 import android.database.Cursor;
@@ -8,6 +10,7 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Typeface;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -22,6 +25,8 @@ import android.widget.TextView;
 
 import org.json.JSONObject;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
@@ -31,12 +36,17 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.zip.Deflater;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
 
 /**
  * Расчёт на телефоне, шаг 1: где стояла камера при каждом снимке и редкое облако точек.
@@ -84,6 +94,11 @@ public class ProcessActivity extends Activity {
         hint.setText("Нажмите на съёмку (сверху — последняя). Во время расчёта не уходите с этого экрана — телефон будет тёплым.");
         hint.setTextSize(12);
         root.addView(hint);
+        Button bClean = new Button(this);
+        bClean.setAllCaps(false);
+        bClean.setText("Убрать снимки старых съёмок из галереи");
+        bClean.setOnClickListener(v -> askCleanGallery());
+        root.addView(bClean);
 
         ScrollView listScroll = new ScrollView(this);
         list = new LinearLayout(this);
@@ -219,6 +234,29 @@ public class ProcessActivity extends Activity {
         }
         String rel = "Download/Scan3D/" + scan + "/";
         Map<String, Uri> files = listFiles(rel);
+        // с 0.16 снимки лежат одним архивом photos.zip — распаковать во временную папку
+        File unz = new File(getFilesDir(), "unzip/" + scan);
+        deleteTree(unz);
+        Map<String, File> zipped = new HashMap<>();
+        if (files.containsKey("photos.zip")) {
+            log("Распаковываю снимки из photos.zip…");
+            if (!unz.mkdirs()) throw new Exception("не создал папку для снимков");
+            try (ZipInputStream z = new ZipInputStream(new BufferedInputStream(
+                    getContentResolver().openInputStream(files.get("photos.zip")), 1 << 16))) {
+                ZipEntry e;
+                byte[] buf = new byte[1 << 16];
+                while ((e = z.getNextEntry()) != null) {
+                    String n = new File(e.getName()).getName(); // только имя: пути из архива не используем
+                    if (e.isDirectory() || !n.startsWith("img_")) continue;
+                    File o = new File(unz, n);
+                    try (OutputStream os = new FileOutputStream(o)) {
+                        int k;
+                        while ((k = z.read(buf)) > 0) os.write(buf, 0, k);
+                    }
+                    zipped.put(n, o);
+                }
+            }
+        }
 
         // 1. какие снимки резкие (frames.csv) и номинальная калибровка (cameras.txt)
         // кадры и их смаз; берутся резкие, а если резких мало — самые резкие из остальных (до 12 пкс)
@@ -227,7 +265,7 @@ public class ProcessActivity extends Activity {
         String frames = readText(files.get("frames.csv"));
         for (String line : frames.split("\n")) {
             String[] f = line.split(",");
-            if (f.length < 10 || f[0].equals("idx") || !files.containsKey(f[1])) continue;
+            if (f.length < 10 || f[0].equals("idx") || (!files.containsKey(f[1]) && !zipped.containsKey(f[1]))) continue;
             double blur;
             try {
                 blur = Double.parseDouble(f[9]);
@@ -285,7 +323,8 @@ public class ProcessActivity extends Activity {
             BitmapFactory.Options o = new BitmapFactory.Options();
             o.inSampleSize = 2;
             Bitmap bm;
-            try (InputStream is = getContentResolver().openInputStream(files.get(name))) {
+            try (InputStream is = zipped.containsKey(name) ? new FileInputStream(zipped.get(name))
+                    : getContentResolver().openInputStream(files.get(name))) {
                 bm = BitmapFactory.decodeStream(is, null, o);
             }
             if (bm == null) {
@@ -301,6 +340,7 @@ public class ProcessActivity extends Activity {
             sc.recycle();
             if (++done % 10 == 0) log("  " + done + " из " + keep.size());
         }
+        deleteTree(unz); // уменьшенные копии уже в рабочей папке
         double s = WORK_WIDTH / fullW;
         String k = String.format(Locale.US, "%.3f;0;%.3f;0;%.3f;%.3f;0;0;1", fx * s, cx * s, fx * s, cy * s);
         log(String.format(Locale.US, "  готово: %d снимков %dx%d, начальная калибровка f=%.1f пкс", done, wOut, hOut, fx * s));
@@ -419,6 +459,160 @@ public class ProcessActivity extends Activity {
     private void step(String s) {
         log("");
         log("== " + s);
+    }
+
+    // ================================================================ уборка галереи
+
+    private static final int REQ_DELETE = 41;
+
+    private void askCleanGallery() {
+        if (busy) return;
+        new AlertDialog.Builder(this)
+                .setTitle("Убрать из галереи")
+                .setMessage("Снимки старых съёмок (img_….jpg) и кадры живой модели (папка live_kf) будут сложены "
+                        + "в архивы photos.zip и live_kf.zip в тех же папках Загрузки/Scan3D, а отдельные файлы — удалены. "
+                        + "Из галереи они исчезнут. Модели, журналы и описания съёмок не трогаются; «Расчёт» читает "
+                        + "снимки из архива. Если какие-то файлы созданы прежней установкой приложения, система "
+                        + "отдельно спросит разрешение их удалить.")
+                .setPositiveButton("Убрать", (d, w) -> {
+                    busy = true;
+                    synchronized (log) {
+                        log.setLength(0);
+                    }
+                    out.setText("");
+                    worker.execute(() -> {
+                        try {
+                            cleanGallery();
+                        } catch (Throwable t) {
+                            log("ОШИБКА: " + t);
+                        } finally {
+                            busy = false;
+                            ui.post(this::loadScans);
+                        }
+                    });
+                })
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    /** Отдельные снимки и кадры съёмок — в архивы; отдельные файлы удаляются только после удачной записи архива. */
+    private void cleanGallery() {
+        Map<String, List<String>> names = new LinkedHashMap<>();
+        Map<String, List<Uri>> uris = new LinkedHashMap<>();
+        java.util.Set<String> have = new java.util.HashSet<>(); // уже есть архивы: rel + имя
+        String[] proj = {MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.RELATIVE_PATH};
+        try (Cursor c = getContentResolver().query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, proj,
+                MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?", new String[]{"Download/Scan3D/%"},
+                MediaStore.MediaColumns.DISPLAY_NAME)) {
+            while (c != null && c.moveToNext()) {
+                String name = c.getString(1), rel = c.getString(2);
+                if (name == null || rel == null) continue;
+                if (!rel.endsWith("/")) rel += "/";
+                Uri u = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, c.getLong(0));
+                String key;
+                if (rel.endsWith("/live_kf/")) key = rel.substring(0, rel.length() - "live_kf/".length()) + "|live_kf.zip";
+                else if (name.matches("img_\\d+\\.jpg")) key = rel + "|photos.zip";
+                else {
+                    if (name.equals("photos.zip") || name.equals("live_kf.zip")) have.add(rel + "|" + name);
+                    continue;
+                }
+                names.computeIfAbsent(key, x -> new ArrayList<>()).add(name);
+                uris.computeIfAbsent(key, x -> new ArrayList<>()).add(u);
+            }
+        }
+        if (names.isEmpty()) {
+            log("Отдельных снимков и кадров в Загрузки/Scan3D нет — убирать нечего.");
+            return;
+        }
+        List<Uri> del = new ArrayList<>();
+        int packs = 0, files = 0;
+        for (String key : names.keySet()) {
+            String rel = key.substring(0, key.indexOf('|')), zipName = key.substring(key.indexOf('|') + 1);
+            String scan = rel.replaceAll("/+$", "");
+            scan = scan.substring(scan.lastIndexOf('/') + 1);
+            if (have.contains(key)) {
+                log(scan + ": " + zipName + " уже есть — эту папку не трогаю");
+                continue;
+            }
+            List<String> n = names.get(key);
+            List<Uri> u = uris.get(key);
+            log(scan + ": " + n.size() + " файлов → " + zipName + "…");
+            if (!zipUris(rel, zipName, n, u, zipName.equals("live_kf.zip"))) continue;
+            packs++;
+            files += n.size();
+            del.addAll(u);
+        }
+        // удалить отдельные файлы: свои — сразу, чужие (от прежней установки) — с разрешения
+        List<Uri> ask = new ArrayList<>();
+        int gone = 0;
+        for (Uri u : del) {
+            try {
+                if (getContentResolver().delete(u, null, null) > 0) gone++;
+            } catch (SecurityException e) {
+                ask.add(u);
+            }
+        }
+        log(String.format(Locale.US, "Готово: архивов %d, файлов в них %d, удалено отдельных %d.", packs, files, gone));
+        if (!ask.isEmpty() && Build.VERSION.SDK_INT >= 30) {
+            log("Ещё " + ask.size() + " файлов создала прежняя установка приложения — система спросит разрешение их удалить.");
+            PendingIntent pi = MediaStore.createDeleteRequest(getContentResolver(), ask);
+            ui.post(() -> {
+                try {
+                    startIntentSenderForResult(pi.getIntentSender(), REQ_DELETE, null, 0, 0, 0);
+                } catch (Throwable t) {
+                    log("Не смог спросить разрешение: " + t);
+                }
+            });
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, android.content.Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req == REQ_DELETE) {
+            log(res == RESULT_OK ? "Оставшиеся отдельные файлы удалены." : "Удаление оставшихся файлов отменено — они в архивах и так есть.");
+            loadScans();
+        }
+    }
+
+    /** Файлы из Загрузок — одним zip туда же. false — архив не записан (тогда ничего не удаляем). */
+    private boolean zipUris(String rel, String zipName, List<String> names, List<Uri> uris, boolean deflate) {
+        Uri zu = null;
+        try {
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.MediaColumns.DISPLAY_NAME, zipName);
+            v.put(MediaStore.MediaColumns.MIME_TYPE, "application/zip");
+            v.put(MediaStore.MediaColumns.RELATIVE_PATH, rel);
+            zu = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+            if (zu == null) throw new java.io.IOException("Загрузки не приняли архив");
+            try (OutputStream os = getContentResolver().openOutputStream(zu)) {
+                if (os == null) throw new java.io.IOException("нет потока записи");
+                ZipOutputStream z = new ZipOutputStream(new BufferedOutputStream(os, 1 << 16));
+                z.setLevel(deflate ? Deflater.BEST_SPEED : Deflater.NO_COMPRESSION);
+                byte[] buf = new byte[1 << 16];
+                for (int i = 0; i < names.size(); i++) {
+                    z.putNextEntry(new ZipEntry(names.get(i)));
+                    try (InputStream in = getContentResolver().openInputStream(uris.get(i))) {
+                        if (in == null) throw new java.io.IOException("не открылся " + names.get(i));
+                        int r;
+                        while ((r = in.read(buf)) > 0) z.write(buf, 0, r);
+                    }
+                    z.closeEntry();
+                }
+                z.finish();
+                z.flush();
+            }
+            return true;
+        } catch (Throwable t) {
+            log("  архив не записан: " + t + " — файлы оставлены как есть");
+            if (zu != null) {
+                try {
+                    getContentResolver().delete(zu, null, null);
+                } catch (Throwable ignored) {
+                }
+            }
+            return false;
+        }
     }
 
     // ================================================================ файлы
