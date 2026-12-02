@@ -227,6 +227,17 @@ inline Sim3 inverse(const Sim3& a) {
     o.t = o.R * a.t * (-o.s);
     return o;
 }
+// Сдвинуть подобие from на долю a к to. Разница раскладывается около точки p (поворот и масштаб — около неё,
+// плюс сдвиг самой точки), и каждая часть берётся долей a.
+inline Sim3 blendToward(const Sim3& from, const Sim3& to, double a, const V3& p) {
+    Sim3 D = compose(to, inverse(from));
+    V3 tau = D.apply(p) - p;
+    Sim3 Da;
+    Da.R = expSO3(logSO3(D.R) * a);
+    Da.s = std::pow(D.s, a);
+    Da.t = p + tau * a - Da.R * p * Da.s;
+    return compose(Da, from);
+}
 
 
 // Простой генератор случайных чисел (одинаковый на телефоне и в проверке).

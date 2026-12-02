@@ -68,7 +68,7 @@ private:
     size_t at(int x, int y, int z) const { return ((size_t)z * N + y) * N + x; }
 };
 
-bool writePlyMesh(const Mesh& m, const std::string& path);
+bool writePlyMesh(const Mesh& m, const std::string& path, const std::string& comment = ""); // comment — ещё строки «comment …»
 // убрать оторванные куски: меньше minVerts вершин или меньше доли от самого большого куска
 void removeSmallPieces(Mesh& m, int minVerts, double fracOfLargest);
 bool writePlyPoints(const std::vector<float>& xyzrgb, const std::string& path); // по 6 чисел, цвет 0..1

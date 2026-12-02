@@ -31,6 +31,7 @@ final class LiveView extends GLSurfaceView {
 
     private volatile boolean follow = true;
     private volatile boolean studied = false; // показ «изученности» вместо цвета
+    private volatile boolean showBox = true;  // голубой куб области модели
     private volatile float yaw = 0, pitch = 25, distMul = 1.6f;
     private volatile long lastTouch;
     private volatile double fx = 464.6;
@@ -112,6 +113,10 @@ final class LiveView extends GLSurfaceView {
         studied = s;
     }
 
+    void setShowBox(boolean b) {
+        showBox = b;
+    }
+
     void setMesh(float[] v, int[] f) {
         queueEvent(() -> rend.upload(v, f));
     }
@@ -138,8 +143,13 @@ final class LiveView extends GLSurfaceView {
         private int vw = 1, vh = 1;
         private double[] boxFor;
 
+        private float[] lastV;   // последняя сетка — заново в буферы, если окно пересоздалось
+        private int[] lastF;
+
         void upload(float[] v, int[] f) {
-            if (bufs[0] == 0) return;
+            lastV = v;
+            lastF = f;
+            if (bufs[0] == 0) return;   // окно ещё не готово — загрузится в onSurfaceCreated
             if (v == null || f == null || f.length == 0) {
                 nIdx = 0;
                 return;
@@ -210,6 +220,7 @@ final class LiveView extends GLSurfaceView {
             nIdx = 0;
             nBox = 0;
             boxFor = null;
+            if (lastV != null) upload(lastV, lastF);
         }
 
         private int shader(int type, String s) {
@@ -307,7 +318,7 @@ final class LiveView extends GLSurfaceView {
                 GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, bufs[1]);
                 GLES30.glDrawElements(GLES30.GL_TRIANGLES, nIdx, GLES30.GL_UNSIGNED_INT, 0);
             }
-            if (nBox > 0) {
+            if (showBox && nBox > 0) {
                 GLES30.glUniform1f(uFlat, 1f);
                 GLES30.glUniform1f(uStudy, 0f);
                 attribs(bufs[2]);

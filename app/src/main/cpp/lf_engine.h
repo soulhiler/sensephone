@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "lf_dense.h"
+#include "lf_align.h"
 #include "lf_geom.h"
 #include "lf_image.h"
 
@@ -179,6 +180,10 @@ private:
     };
     std::vector<FusedKF> fused_;
     size_t fusedBytes_ = 0;
+    bool oldAlign_ = std::getenv("LF_ALIGN_OLD") != nullptr; // для сравнения на компьютере
+    AlignParams alignPrm_;
+    double wTypSum_ = 0;   // обычный вес вплавленной карты — для порога «ячейку модели уже видели»
+    int wTypN_ = 0;
     bool refuseOff_ = false;               // памяти на хранение карт не хватило — якоря больше не применяются
     // Расхождение «модель по якорям» против «модель как построена» у каждого якоря, разложенное около центра
     // объёма (поворот, масштаб, сдвиг центра) — его сглаживаем по времени и прикладываем ко всем картам.

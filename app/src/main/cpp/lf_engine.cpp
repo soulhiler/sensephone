@@ -1,4 +1,5 @@
 #include "lf_engine.h"
+#include "lf_align.h"
 
 #include <sys/stat.h>
 
@@ -16,6 +17,7 @@ static const double DEG = 180.0 / M_PI;
 Engine::Engine(const Config& c) : cfg_(c) {
     K_.fx = c.fx; K_.fy = c.fy; K_.cx = c.cx; K_.cy = c.cy; K_.w = c.w; K_.h = c.h;
     Kh_ = K_.scaled(0.5);
+    alignParamsFromEnv(alignPrm_);
     // оси камеры через оси телефона для основной (задней) камеры: z камеры = −z телефона,
     // в плоскости экрана — поворот на угол установки матрицы
     Pcd_[0] = M3::rows(1, 0, 0, 0, -1, 0, 0, 0, -1);
@@ -843,23 +845,46 @@ void Engine::runJob(Job& j) {
             }
     }
     const double t1 = nowMs();
-    char alignNote[160] = "";
+    char alignNote[320] = "";
     if (ok && ds.valid > 200) {
         // Сначала приложить карту к уже построенной модели (поправка дрейфа слежения: сдвиг, поворот, масштаб),
         // потом вплавлять. Иначе на втором круге уплывшие карты разрушают то, что уже построено.
+        Sim3 Ti = corr_;   // поправка, с которой вплавится эта карта
         if (depthMaps_ >= 4 && !std::getenv("LF_NOALIGN")) {
             Sim3 T = corr_;
-            double e0 = 0, e1 = 0;
-            int used = 0;
-            if (alignToModel(depth, j.ref.K, j.ref.P, T, &e0, &e1, &used)) {
-                corr_ = T;
-                aligned_++;
-                std::snprintf(alignNote, sizeof alignNote, "; к модели: %.1f → %.1f мм по %d точкам, масштаб ×%.3f", e0 * 1000,
-                              e1 * 1000, used, corr_.s);
+            if (oldAlign_) {
+                double e0 = 0, e1 = 0;
+                int used = 0;
+                if (alignToModel(depth, j.ref.K, j.ref.P, T, &e0, &e1, &used)) {
+                    corr_ = T;
+                    Ti = T;
+                    aligned_++;
+                    std::snprintf(alignNote, sizeof alignNote, "; к модели: %.1f → %.1f мм по %d точкам, масштаб ×%.3f", e0 * 1000,
+                                  e1 * 1000, used, corr_.s);
+                } else {
+                    alignRejected_++;
+                    std::snprintf(alignNote, sizeof alignNote, "; к модели не приложилась (%d точек, %.1f → %.1f мм)", used, e0 * 1000,
+                                  e1 * 1000);
+                }
             } else {
-                alignRejected_++;
-                std::snprintf(alignNote, sizeof alignNote, "; к модели не приложилась (%d точек, %.1f → %.1f мм)", used, e0 * 1000,
-                              e1 * 1000);
+                // модель «фотографируется» лучами с ожидаемого места, каждая точка карты — к точке модели под ней
+                AlignStats as;
+                AlignParams prm = alignPrm_;
+                if (prm.minWRel > 0 && wTypN_ > 0) prm.minW = (float)std::max(0.02, prm.minWRel * wTypSum_ / wTypN_);
+                Cam Kd = j.ref.K;
+                Kd.w = depth.w;
+                Kd.h = depth.h;
+                if (alignProjective(vol_, depth, Kd, j.ref.P, T, prm, as, cfg_.threads)) {
+                    Ti = T;
+                    corr_ = blendToward(corr_, T, prm.drift, T.apply(as.pc));
+                    aligned_++;
+                    std::snprintf(alignNote, sizeof alignNote, "; к модели: %.1f → %.1f мм по %d парам, шаг %.0f мм %.1f° ×%.3f, масштаб ×%.3f",
+                                  as.rms0 * 1000, as.rms1 * 1000, as.pairs, as.moveMm, as.rotDeg, as.scale, Ti.s);
+                } else {
+                    alignRejected_++;
+                    std::snprintf(alignNote, sizeof alignNote, "; к модели не приложилась (%s; пар %d из %d, %.1f → %.1f мм)", as.why,
+                                  as.pairs, as.pts, as.rms0 * 1000, as.rms1 * 1000);
+                }
             }
         }
         const size_t kfBytes = depth.d.size() * 3 + (j.rgb ? j.rgb->size() : 0) + 256;
@@ -885,14 +910,15 @@ void Engine::runJob(Job& j) {
                 fk.wt[q] = (uint8_t)std::min(255.f, wimg.d[q] * 100.f + 0.5f);
             }
             fk.rgb = j.rgb;
-            fk.F = corr_;
+            fk.F = Ti;
             fused_.push_back(std::move(fk));
         }
-        Pose Pm = corr_.mapPose(j.ref.P);
-        if (corr_.s != 1.0) for (float& d : depth.d) d *= (float)corr_.s;
+        Pose Pm = Ti.mapPose(j.ref.P);
+        if (Ti.s != 1.0) for (float& d : depth.d) d *= (float)Ti.s;
         Cam Kc = K_;
         vol_.integrate(depth, wimg, j.ref.K, Pm, *j.rgbFull, Kc, cfg_.threads);
         depthMaps_++;
+        if (wN) { wTypSum_ += wMean / wN; wTypN_++; }
         std::lock_guard<std::mutex> l(sm_);
         corrShown_ = corr_;
     }
@@ -1173,7 +1199,15 @@ std::string Engine::finish() {
     if (!cfg_.workDir.empty()) {
         Mesh m;
         { std::lock_guard<std::mutex> l(mm_); m = mesh_; }
-        if (m.nf() > 0 && writePlyMesh(m, cfg_.workDir + "/live_model.ply")) saved += " live_model.ply";
+        // для просмотра в приложении: где «верх» и куб модели (в системе модели)
+        char cm[200];
+        {
+            std::lock_guard<std::mutex> l(sm_);
+            V3 up = corr_.R * upW_;
+            std::snprintf(cm, sizeof cm, "scan3d up %.4f %.4f %.4f\ncomment scan3d box %.4f %.4f %.4f %.4f", up.x, up.y, up.z, volC_.x,
+                          volC_.y, volC_.z, volSide_);
+        }
+        if (m.nf() > 0 && writePlyMesh(m, cfg_.workDir + "/live_model.ply", cm)) saved += " live_model.ply";
         std::vector<float> pts;
         mapPointsCopy(pts);
         if (!pts.empty() && writePlyPoints(pts, cfg_.workDir + "/live_points.ply")) saved += " live_points.ply";

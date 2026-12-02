@@ -482,11 +482,12 @@ void removeSmallPieces(Mesh& m, int minVerts, double fracOfLargest) {
     m.f.swap(f2);
 }
 
-bool writePlyMesh(const Mesh& m, const std::string& path) {
+bool writePlyMesh(const Mesh& m, const std::string& path, const std::string& comment) {
     FILE* fp = std::fopen(path.c_str(), "wb");
     if (!fp) return false;
+    std::fprintf(fp, "ply\nformat binary_little_endian 1.0\ncomment Scan3D live model (metres, scale from focus)\n");
+    if (!comment.empty()) std::fprintf(fp, "comment %s\n", comment.c_str());
     std::fprintf(fp,
-                 "ply\nformat binary_little_endian 1.0\ncomment Scan3D live model (metres, scale from focus)\n"
                  "element vertex %d\nproperty float x\nproperty float y\nproperty float z\n"
                  "property float nx\nproperty float ny\nproperty float nz\n"
                  "property uchar red\nproperty uchar green\nproperty uchar blue\nproperty float quality\n"
