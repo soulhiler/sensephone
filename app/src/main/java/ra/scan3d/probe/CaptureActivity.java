@@ -1393,10 +1393,13 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         File mf = new File(dir, "live_model.ply");
         double[] vol = f.volume();   // центр, сторона куба и «верх» в системе слежения — до release
         f.release();
+        // сначала — живая модель в папку скана: если телефон прервёт уточнение, она останется
+        Uri mu = mf.exists() ? saveFileUri(path, name + "_model.ply", mf) : null;
+        boolean model = mu != null;
         // уточнение: положения кадров по самим кадрам, глубина и модель заново; живая модель уходит в архив разбора
         String refNote = "";
         File rf = new File(dir, "refined_model.ply");
-        if (REFINE && mf.exists()) {
+        if (REFINE && model) {
             try {
                 double[] up = vol != null && vol.length >= 7 ? new double[]{vol[4], vol[5], vol[6]} : null;
                 liveNote = "уточняю модель по кадрам (минута-две)…";
@@ -1406,10 +1409,8 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             }
         }
         refining = false;
-        // в папку скана — модель (уточнённая, если вышла); журнал, кадры и прочее для разбора упакует writeMeta
-        boolean model = false, refined = rf.exists();
-        File best = refined ? rf : mf;
-        if (best.exists() && saveFile(path, name + "_model.ply", best)) model = true;
+        // уточнённая модель — на место живой (тот же файл); журнал, кадры и прочее для разбора упакует writeMeta
+        boolean refined = model && rf.exists() && rewrite(mu, rf);
         final String msg = (model ? "Скан " + name + " сохранён: Загрузки/Scan3D/" + name + "\n"
                 + (refined ? "Модель уточнена по кадрам. " : REFINE ? "Модель — живая (уточнить не вышло). " : "")
                 + "Посмотреть и отправить — кнопка «Сканы»."
@@ -1421,6 +1422,24 @@ public class CaptureActivity extends Activity implements SensorEventListener {
 
     /** Файл с диска — в Загрузки (по кускам, без чтения целиком в память). */
     private boolean saveFile(String relPath, String name, File src) {
+        return saveFileUri(relPath, name, src) != null;
+    }
+
+    /** Переписать уже сохранённый в Загрузки файл новым содержимым (тот же файл, без копии рядом). */
+    private boolean rewrite(Uri u, File src) {
+        try (OutputStream os = getContentResolver().openOutputStream(u, "wt"); InputStream in = new FileInputStream(src)) {
+            if (os == null) throw new java.io.IOException("нет потока записи");
+            byte[] buf = new byte[1 << 16];
+            int r;
+            while ((r = in.read(buf)) > 0) os.write(buf, 0, r);
+            return true;
+        } catch (Throwable t) {
+            camError = "уточнённая модель не записалась: " + t;
+            return false;
+        }
+    }
+
+    private Uri saveFileUri(String relPath, String name, File src) {
         try {
             ContentValues v = new ContentValues();
             v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
@@ -1434,10 +1453,10 @@ public class CaptureActivity extends Activity implements SensorEventListener {
                 int r;
                 while ((r = in.read(buf)) > 0) os.write(buf, 0, r);
             }
-            return true;
+            return u;
         } catch (Throwable t) {
             camError = "не сохранён " + name + ": " + t;
-            return false;
+            return null;
         }
     }
 
