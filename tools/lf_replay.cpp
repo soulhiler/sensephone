@@ -214,6 +214,7 @@ int main(int argc, char** argv) {
     }
     Volume vol;
     vol.init(vc, side, 128);
+    if (const char* tv = std::getenv("LF_TRUNCVOX")) vol.trunc = (float)(std::atof(tv) * vol.vox);   // опыт: толщина слоя
     std::printf("объём: центр (%.3f %.3f %.3f), сторона %.3f м, ячейка %.1f мм; режим %s%s\n", vc.x, vc.y, vc.z, side, vol.vox * 1000,
                 mode.c_str(), skip ? " + пропуск несогласных" : "");
     std::ifstream csv(dir + "/keyframes.csv");
@@ -344,6 +345,8 @@ int main(int argc, char** argv) {
             alignParamsFromEnv(prm);
             if (prm.minWRel > 0 && wTypN > 0) prm.minW = (float)std::max(0.02, prm.minWRel * wTypSum / wTypN);
             Sim3 Tp = corr;
+            if (const char* dd = std::getenv("LF_DUMPID"))
+                if (std::atoi(dd) == id) g_alignDump = std::fopen((out + "/pairs_" + std::to_string(id) + ".csv").c_str(), "w");
             ok = alignProjective(vol, depth, K, P, Tp, prm, st, 2);
         } else if (n >= 4 && (mode == "new" || fileAlign)) {
             AlignParams prm;

@@ -4,9 +4,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 
 namespace lf {
+
+FILE* g_alignDump = nullptr;   // для разбора на компьютере: пары первого шага (точка, точка модели, направление, ошибка)
 
 namespace {
 
@@ -89,6 +92,51 @@ void raycast(const Volume& vol, const ModelView& in, float minW, ModelView& mv, 
     });
 }
 
+// Убрать из «фотографии» модели точки у скачков глубины (края предметов): пара у края часто берёт не ту
+// поверхность — точку стола за краем ящика сравнивают с боком ящика.
+void dropModelEdges(ModelView& mv, double rel) {
+    const int w = mv.K.w, h = mv.K.h;
+    std::vector<double> z((size_t)w * h, 0);
+    for (int i = 0; i < w * h; i++) if (mv.ok[i]) z[i] = mv.P.toCam(mv.V[i]).z;
+    std::vector<uint8_t> ok2 = mv.ok;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            size_t i = (size_t)y * w + x;
+            if (!mv.ok[i]) continue;
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++) {
+                    int xx = x + dx, yy = y + dy;
+                    if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+                    size_t j = (size_t)yy * w + xx;
+                    if (!mv.ok[j] || std::fabs(z[j] - z[i]) > rel * z[i]) { ok2[i] = 0; dy = 2; break; }
+                }
+        }
+    mv.ok.swap(ok2);
+}
+
+// Убрать точки модели, где её поверхность круто поворачивает (рёбра и углы): объём скругляет выпуклые рёбра
+// внутрь, и острое ребро новой карты оказывается «снаружи» модели — подгонка сжимает карту без причины.
+void dropModelCurved(ModelView& mv, double maxDeg) {
+    const int w = mv.K.w, h = mv.K.h;
+    const double cmin = std::cos(maxDeg * M_PI / 180);
+    std::vector<uint8_t> ok2 = mv.ok;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            size_t i = (size_t)y * w + x;
+            if (!mv.ok[i]) continue;
+            bool bad = false;
+            for (int dy = -1; dy <= 1 && !bad; dy++)
+                for (int dx = -1; dx <= 1; dx++) {
+                    int xx = x + dx, yy = y + dy;
+                    if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+                    size_t j = (size_t)yy * w + xx;
+                    if (mv.ok[j] && dot(mv.N[i], mv.N[j]) < cmin) { bad = true; break; }
+                }
+            if (bad) ok2[i] = 0;
+        }
+    mv.ok.swap(ok2);
+}
+
 // Сумма по парам: H, g для шага поправки; возвращает число пар и сумму r².
 // Шаг: поворот около середины карты c, сдвиг, масштаб — около точки sp (середина карты или камера).
 int accumulate(const std::vector<V3>& pts, const std::vector<V3>& nrm, double ncos, const Sim3& S, const ModelView& mv, const V3& c,
@@ -112,6 +160,9 @@ int accumulate(const std::vector<V3>& pts, const std::vector<V3>& nrm, double nc
         // пара только если поверхности смотрят в одну сторону: иначе точка края предмета «садится» на пол за ним
         if (useN && dot(S.R * nrm[k], N) < ncos) continue;
         double r = dot(N, dq);
+        if (g_alignDump && H)
+            std::fprintf(g_alignDump, "%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.4f,%.4f,%.4f,%.5f,%d,%d,%.5f,%.5f,%.5f\n", q.x, q.y, q.z, mv.V[i].x,
+                         mv.V[i].y, mv.V[i].z, N.x, N.y, N.z, r, u, v, c.x, c.y, c.z);
         r2 += r * r;
         n++;
         if (!H) continue;
@@ -172,6 +223,12 @@ void alignParamsFromEnv(AlignParams& p) {
     p.drift = envd("LF_ALPHA", p.drift);
     p.normalCos = envd("LF_NCOS", p.normalCos);
     p.scaleFrom = (int)envd("LF_SCALEFROM", p.scaleFrom);
+    p.modelEdge = envd("LF_MEDGE", p.modelEdge);
+    p.mapEdge = envd("LF_EDGE", p.mapEdge);
+    p.modelCurvDeg = envd("LF_CURV", p.modelCurvDeg);
+    p.minSolvePairs = (int)envd("LF_MINSOLVE", p.minSolvePairs);
+    p.maxDist[1] = envd("LF_MD1", p.maxDist[1]);
+    p.maxDist[2] = envd("LF_MD2", p.maxDist[2]);
 }
 
 bool alignProjective(const Volume& vol, const ImgF& depth, const Cam& K, const Pose& P, Sim3& T, const AlignParams& prm,
@@ -183,6 +240,7 @@ bool alignProjective(const Volume& vol, const ImgF& depth, const Cam& K, const P
     const M3 Rwc = P.R.t();
     V3 pc;
     const bool wantN = prm.normalCos > -1.5;
+    const double mapEdge = prm.mapEdge;   // точки карты у скачка глубины (край предмета) — мимо
     const int nb = 3;   // соседи для направления поверхности карты — через 3 точки (по соседним шумно)
     for (int y = 1; y < depth.h - 1; y += prm.stride)
         for (int x = 1; x < depth.w - 1; x += prm.stride) {
@@ -201,6 +259,17 @@ bool alignProjective(const Volume& vol, const ImgF& depth, const Cam& K, const P
                 if (dot(n, K.ray(x, y)) > 0) n = n * -1.0;   // к камере
                 n = Rwc * n;
             }
+            if (mapEdge > 0) {
+                bool edge = false;
+                for (int dy = -2; dy <= 2 && !edge; dy += 2)
+                    for (int dx = -2; dx <= 2 && !edge; dx += 2) {
+                        int xx = x + dx, yy = y + dy;
+                        if (xx < 0 || yy < 0 || xx >= depth.w || yy >= depth.h) { edge = true; break; }
+                        float zn = depth.at(xx, yy);
+                        if (zn <= 0 || std::fabs(zn - z) > mapEdge * z) edge = true;
+                    }
+                if (edge) continue;
+            }
             V3 p = Rwc * (K.ray(x, y) * z - P.t);
             pts.push_back(p);
             if (wantN) nrm.push_back(n);
@@ -218,6 +287,8 @@ bool alignProjective(const Volume& vol, const ImgF& depth, const Cam& K, const P
     want.K = Kd.scaled(1.0 / prm.rayStride);
     want.P = T.mapPose(P);
     raycast(vol, want, prm.minW, mv, threads);
+    if (prm.modelEdge > 0) dropModelEdges(mv, prm.modelEdge);
+    if (prm.modelCurvDeg > 0) dropModelCurved(mv, prm.modelCurvDeg);
     const V3 c = T.apply(pc);         // поворот — около середины карты
     // Масштаб — около середины карты. Проверено на настоящей съёмке: около камеры масштаб путается со сдвигом
     // вдоль взгляда (плоскость, снятая прямо, одинаково сдвигается и растягивается), приложилось вдвое меньше карт.
@@ -232,8 +303,9 @@ bool alignProjective(const Volume& vol, const ImgF& depth, const Cam& K, const P
     };
     // до: пары на грубой и точной ступенях
     double r2;
-    st.pairs0 = accumulate(pts, nrm, prm.normalCos, T, mv, c, cam, prm.maxDist[0], 1, nullptr, nullptr, r2);
-    int nf0 = accumulate(pts, nrm, prm.normalCos, T, mv, c, cam, prm.maxDist[2], 1, nullptr, nullptr, r2);
+    // видит ли карта построенное — по всем парам (без проверки направлений: она только для подгонки)
+    st.pairs0 = accumulate(pts, nrm, -2, T, mv, c, cam, prm.maxDist[0], 1, nullptr, nullptr, r2);
+    int nf0 = accumulate(pts, nrm, -2, T, mv, c, cam, prm.maxDist[2], 1, nullptr, nullptr, r2);
     st.rms0 = nf0 ? std::sqrt(r2 / nf0) : 1e9;
     if (st.pairs0 < prm.minPairs || st.pairs0 < prm.minOverlap * st.pts) {
         st.why = "карта почти не видит построенного";
@@ -246,11 +318,13 @@ bool alignProjective(const Volume& vol, const ImgF& depth, const Cam& K, const P
     const double sig[7] = {prm.sigRotDeg * M_PI / 180, prm.sigRotDeg * M_PI / 180, prm.sigRotDeg * M_PI / 180,
                            prm.sigMove, prm.sigMove, prm.sigMove, prm.sigScale};
     for (int lev = 0; lev < 3; lev++) {
-        const double md = prm.maxDist[lev], hub = std::max(0.004, 0.3 * md);
+        static const double hubK = std::getenv("LF_HUBK") ? std::atof(std::getenv("LF_HUBK")) : 0.3;
+        const double md = prm.maxDist[lev], hub = std::max(0.004, hubK * md);
         for (int it = 0; it < prm.iters[lev]; it++) {
             double H[49] = {0}, g[7] = {0};
             int n = accumulate(pts, nrm, prm.normalCos, S, mv, c, cam, md, hub, H, g, r2);
-            if (n < prm.minPairs / 2) break;
+            if (g_alignDump) { std::fclose(g_alignDump); g_alignDump = nullptr; }
+            if (n < prm.minSolvePairs) break;
             // мягкая привязка накопленного шага к нулю (держит то, что картой не определяется: сдвиг вдоль плоскости)
             Sim3 D = compose(S, inverse(T));
             V3 dl = logSO3(D.R);
@@ -275,7 +349,9 @@ bool alignProjective(const Volume& vol, const ImgF& depth, const Cam& K, const P
                 break;
         }
     }
-    st.pairs = accumulate(pts, nrm, prm.normalCos, S, mv, c, cam, prm.maxDist[2], 1, nullptr, nullptr, r2);
+    int nfS = accumulate(pts, nrm, prm.normalCos, S, mv, c, cam, prm.maxDist[2], 1, nullptr, nullptr, r2);
+    (void)nfS;
+    st.pairs = accumulate(pts, nrm, -2, S, mv, c, cam, prm.maxDist[2], 1, nullptr, nullptr, r2);
     st.rms1 = st.pairs ? std::sqrt(r2 / st.pairs) : 1e9;
     st.moveMm = norm(S.apply(pc) - T.apply(pc)) * 1000;
     st.rotDeg = angleOf(S.R * T.R.t()) * 180 / M_PI;

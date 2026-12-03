@@ -148,6 +148,10 @@ public class CaptureActivity extends Activity implements SensorEventListener {
     private volatile int shots, blurred;
     private final StringBuilder framesCsv = new StringBuilder();
     private final StringBuilder gyroCsv = new StringBuilder();
+    // акселерометр — для будущего расчёта настоящего размера (метры по ускорениям телефона); в архив для разбора
+    private final StringBuilder accelCsv = new StringBuilder();
+    private volatile int liveState = -1;     // состояние слежения по последнему опросу
+    private long lostSinceMs, lastBuzzMs;    // когда слежение потеряно и когда последний раз дрожали
     private final Map<Long, TotalCaptureResult> pendRes = new HashMap<>();
     private final Map<Long, byte[]> pendImg = new HashMap<>();
     private volatile float[] capQ;
@@ -368,6 +372,8 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         Sensor rv = sm.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR);
         if (g != null) sm.registerListener(this, g, SensorManager.SENSOR_DELAY_FASTEST, sensH);
         if (rv != null) sm.registerListener(this, rv, SensorManager.SENSOR_DELAY_FASTEST, sensH);
+        Sensor acc = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+        if (acc != null) sm.registerListener(this, acc, SensorManager.SENSOR_DELAY_FASTEST, sensH);
         if (preview.isAvailable()) openCameraIfAllowed();
         ui.post(tick);
     }
@@ -737,6 +743,12 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             gyroCsv.setLength(0);
             gyroCsv.append("t_ns,wx,wy,wz\n");
         }
+        synchronized (accelCsv) {
+            accelCsv.setLength(0);
+            accelCsv.append("t_ns,ax,ay,az\n");   // м/с², оси телефона, с весом (как отдаёт датчик)
+        }
+        liveState = -1;
+        lostSinceMs = 0;
         synchronized (qLock) {
             qLast = null;
         }
@@ -962,6 +974,10 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         synchronized (gyroCsv) {
             gyro = gyroCsv.toString();
         }
+        String accel;
+        synchronized (accelCsv) {
+            accel = accelCsv.toString();
+        }
         final int n = shots, bl = blurred;
         String cams = "# COLMAP cameras.txt: номинальная калибровка из камеры телефона (не измерена)\n"
                 + "# CAMERA_ID MODEL WIDTH HEIGHT fx fy cx cy\n"
@@ -975,7 +991,8 @@ public class CaptureActivity extends Activity implements SensorEventListener {
                 + String.format(Locale.US, "шаг поворота %.0f°, допустимый смаз %.1f пкс\n", STEP_DEG, BLUR_MAX_PX)
                 + "снимков: " + n + ", из них смазанных: " + bl + "\n"
                 + "В папке скана: <скан>_model.ply — модель; <скан>_razbor.zip — для разбора (журнал, путь камеры, кадры с\n"
-                + "глубинами, гироскоп, это описание); <скан>_photos.zip — снимки с frames.csv и cameras.txt (если снимали).\n";
+                + "глубинами, гироскоп, акселерометр, это описание); <скан>_photos.zip — снимки с frames.csv и cameras.txt\n"
+                + "(если снимали).\n";
         String err = null;
         // снимки — одним архивом, вместе с их описанием и калибровкой (их читает «Расчёт»)
         File pd = new File(getFilesDir(), "photos/" + name);
@@ -996,6 +1013,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         List<Zips.Item> rz = new ArrayList<>();
         rz.add(Zips.Item.text("scan.txt", info));
         rz.add(Zips.Item.text("gyro.csv", gyro));
+        rz.add(Zips.Item.text("accel.csv", accel));
         if (n > 0) rz.add(Zips.Item.text("frames.csv", frames));
         for (String fn : new String[]{"live_log.txt", "trajectory.csv", "track_points.ply", "anchors_cameras.json"})
             rz.add(Zips.Item.file(fn, new File(work, fn)));
@@ -1087,6 +1105,14 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             synchronized (qLock) {
                 SensorManager.getQuaternionFromVector(qNow, e.values);
             }
+            return;
+        }
+        if (e.sensor.getType() == Sensor.TYPE_ACCELEROMETER) {
+            if (scanning)
+                synchronized (accelCsv) {
+                    accelCsv.append(e.timestamp).append(',').append(e.values[0]).append(',').append(e.values[1]).append(',')
+                            .append(e.values[2]).append('\n');
+                }
             return;
         }
         if (e.sensor.getType() != Sensor.TYPE_GYROSCOPE) return;
@@ -1182,6 +1208,8 @@ public class CaptureActivity extends Activity implements SensorEventListener {
                             + "2. «Старт» — и плавно сдвиньтесь вбок на ладонь, пока не загорятся зелёные точки.\n"
                             + "3. Медленно обходите предмет по кругу, не останавливаясь. Модель растёт в окне справа.\n"
                             + "4. Касание окна — облёт модели пальцем. «Стоп» — модель сохраняется.\n"
+                            + "Держите 20–30 см до предмета, без рывков. Телефон дрожит и строка красная — слежение потеряно: "
+                            + "вернитесь туда, где всё шло хорошо, и замрите.\n"
                             + "Кнопка «Цвет»/«Изучено»: красное — смотрели мало, зелёное — достаточно. "
                             + "Чем дольше и ближе смотрите на место, тем точнее там форма и цвет.\n"
                             + "5. «Сканы» — готовые модели: посмотреть, отправить почтой или в мессенджер, удалить.\n"
@@ -1220,6 +1248,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             if (!lastShotNote.isEmpty()) s.append('\n').append(lastShotNote).append('\n');
             if (!liveNote.isEmpty()) s.append('\n').append(liveNote).append('\n');
             status.setText(s);
+            lostAlarm();
             LiveFusion f = lf;
             overlay.set(f != null ? f.tracks() : null, sensorOrient, yuvSize == null ? 640 : yuvSize.getWidth(),
                     yuvSize == null ? 480 : yuvSize.getHeight());
@@ -1237,12 +1266,36 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         }
     };
 
+    /**
+     * Слежение потеряно — телефон дрожит (сразу и потом раз в 2 с), строка состояния краснеет: без этого легко
+     * снимать впустую (в скане ящика 03.12 после потери ушло 40 с из 75).
+     */
+    private void lostAlarm() {
+        final boolean lost = scanning && lf != null && liveState >= 3;
+        status.setBackgroundColor(lost ? 0xffffd6d6 : 0x00000000);
+        if (!lost) {
+            lostSinceMs = 0;
+            return;
+        }
+        long now = android.os.SystemClock.uptimeMillis();
+        if (lostSinceMs == 0) lostSinceMs = now;
+        if (now - lastBuzzMs < 2000) return;
+        lastBuzzMs = now;
+        try {
+            android.os.Vibrator v = getSystemService(android.os.Vibrator.class);
+            if (v != null && v.hasVibrator())
+                v.vibrate(android.os.VibrationEffect.createWaveform(new long[]{0, 150, 90, 150}, -1));
+        } catch (Throwable ignored) {
+        }
+    }
+
     /** Строки состояния живой модели. */
     private void liveStatus(StringBuilder s) {
         LiveFusion f = lf;
         double[] st = f == null ? null : f.status();
         if (st == null) return;
         int state = (int) st[LiveFusion.ST_STATE];
+        liveState = state;
         switch (state) {
             case 0:
                 s.append("ЖИВАЯ МОДЕЛЬ: наведите на предмет с рисунком — мало заметных мест\n");
