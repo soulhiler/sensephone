@@ -2,6 +2,7 @@
 #include <jni.h>
 
 #include "lf_engine.h"
+#include "lf_refine.h"
 
 using lf::Engine;
 
@@ -125,6 +126,33 @@ JNIEXPORT jstring JNICALL Java_ra_scan3d_probe_LiveFusion_nFinish(JNIEnv* env, j
 
 JNIEXPORT void JNICALL Java_ra_scan3d_probe_LiveFusion_nDestroy(JNIEnv*, jclass, jlong h) {
     delete E(h);
+}
+
+// Уточнение модели после съёмки (lf_refine): положения кадров по снимкам → глубина заново → модель заново.
+// progress — объект с методом step(int done, int total); вызывается в этом же потоке.
+JNIEXPORT jstring JNICALL Java_ra_scan3d_probe_LiveFusion_nRefine(JNIEnv* env, jclass, jstring kfDir, jstring logPath,
+                                                                   jstring poses, jstring out, jint threads, jdoubleArray up,
+                                                                   jobject progress) {
+    auto str = [env](jstring s) {
+        if (!s) return std::string();
+        const char* c = env->GetStringUTFChars(s, nullptr);
+        std::string r = c ? c : "";
+        if (c) env->ReleaseStringUTFChars(s, c);
+        return r;
+    };
+    lf::RefineIn in;
+    in.kfDir = str(kfDir);
+    in.logPath = str(logPath);
+    in.posesCsv = str(poses);
+    in.outPly = str(out);
+    in.threads = threads > 0 ? threads : 4;
+    if (up && env->GetArrayLength(up) >= 3) env->GetDoubleArrayRegion(up, 0, 3, in.up);
+    jmethodID mid = nullptr;
+    if (progress) mid = env->GetMethodID(env->GetObjectClass(progress), "step", "(II)V");
+    if (mid) in.progress = [env, progress, mid](int d, int t) { env->CallVoidMethod(progress, mid, d, t); };
+    bool ok = false;
+    std::string r = lf::refineScan(in, &ok);
+    return env->NewStringUTF(r.c_str());
 }
 
 } // extern "C"

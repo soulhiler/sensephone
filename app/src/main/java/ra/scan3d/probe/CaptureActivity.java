@@ -85,6 +85,9 @@ public class CaptureActivity extends Activity implements SensorEventListener {
     // поправкой, а поправка по снимкам считает только положение камеры, не ошибку самой карты. На проверочной сцене
     // вместе они дают хуже, чем приложение одно (форма 0.37 против 0.30 мм). Код оставлен для следующих опытов.
     private static final boolean ANCHORS = false;
+    /** После «Стоп» — уточнить модель: положения кадров по самим кадрам, глубина и модель заново (0.21, Г-8). */
+    private static final boolean REFINE = true;
+    private volatile boolean refining;   // идёт уточнение прошлой съёмки — новую не начинать (мешали бы друг другу)
     private static final long STILL_WINDOW_NS = 120_000_000L; // сколько телефон должен быть спокоен перед снимком
     private static final String CAM = "0";
     private static final int REQ_CAMERA = 1;
@@ -389,8 +392,13 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             final String path = scanPath, name = scanName;
             final LiveFusion f = lf;
             lf = null;
+            if (f != null && REFINE) refining = true;
             writer.execute(() -> {
-                if (f != null) finishLive(f, path, name);
+                try {
+                    if (f != null) finishLive(f, path, name);
+                } finally {
+                    refining = false;
+                }
                 writeMeta(path, name, 0);
             });
         }
@@ -648,6 +656,10 @@ public class CaptureActivity extends Activity implements SensorEventListener {
     }
 
     private void startScan() {
+        if (refining) {
+            camError = "подождите: уточняю модель прошлой съёмки (минута-две)";
+            return;
+        }
         TotalCaptureResult r = lastPrev;
         if (ss == null || r == null) {
             camError = "камера ещё не готова";
@@ -774,8 +786,13 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         final LiveFusion f = lf;
         lf = null; // кадры больше не идут в модель
         if (f != null) liveNote = "достраиваю модель и сохраняю…";
+        if (f != null && REFINE) refining = true;   // до уточнения новую съёмку не начинать
         writer.execute(() -> {
-            if (f != null) finishLive(f, path, name);
+            try {
+                if (f != null) finishLive(f, path, name);
+            } finally {
+                refining = false;
+            }
             writeMeta(path, name, f != null ? 0 : 1500);
         });
         startAutoPreview();
@@ -1015,8 +1032,12 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         rz.add(Zips.Item.text("gyro.csv", gyro));
         rz.add(Zips.Item.text("accel.csv", accel));
         if (n > 0) rz.add(Zips.Item.text("frames.csv", frames));
-        for (String fn : new String[]{"live_log.txt", "trajectory.csv", "track_points.ply", "anchors_cameras.json"})
+        for (String fn : new String[]{"live_log.txt", "trajectory.csv", "track_points.ply", "anchors_cameras.json", "refine_poses.csv"})
             rz.add(Zips.Item.file(fn, new File(work, fn)));
+        // живая модель — для сравнения, если в папку скана легла уточнённая
+        if (new File(work, "refined_model.ply").exists()) rz.add(Zips.Item.file("live_model.ply", new File(work, "live_model.ply")));
+        for (String fn : new String[]{"poses.csv", "refine_log.txt", "pairs.txt"})
+            rz.add(Zips.Item.file("sfm/" + fn, new File(work, "sfm/" + fn)));
         File[] kf = new File(work, "kf").listFiles();
         if (kf != null) {
             Arrays.sort(kf);
@@ -1207,7 +1228,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
                             + "1. Матовый предмет с рисунком, в центре кадра, резко.\n"
                             + "2. «Старт» — и плавно сдвиньтесь вбок на ладонь, пока не загорятся зелёные точки.\n"
                             + "3. Медленно обходите предмет по кругу, не останавливаясь. Модель растёт в окне справа.\n"
-                            + "4. Касание окна — облёт модели пальцем. «Стоп» — модель сохраняется.\n"
+                            + "4. Касание окна — облёт модели пальцем. «Стоп» — модель уточняется по кадрам (минута-две) и сохраняется.\n"
                             + "Держите 20–30 см до предмета, без рывков. Телефон дрожит и строка красная — слежение потеряно: "
                             + "вернитесь туда, где всё шло хорошо, и замрите.\n"
                             + "Кнопка «Цвет»/«Изучено»: красное — смотрели мало, зелёное — достаточно. "
@@ -1369,14 +1390,31 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             liveMesh.setFollow(false); // после остановки — облёт готовой модели
         });
         File dir = new File(f.dir);
-        // в папку скана — модель; журнал, кадры и прочее для разбора упакует writeMeta одним архивом
-        boolean model = false;
         File mf = new File(dir, "live_model.ply");
-        if (mf.exists() && saveFile(path, name + "_model.ply", mf)) model = true;
+        double[] vol = f.volume();   // центр, сторона куба и «верх» в системе слежения — до release
         f.release();
+        // уточнение: положения кадров по самим кадрам, глубина и модель заново; живая модель уходит в архив разбора
+        String refNote = "";
+        File rf = new File(dir, "refined_model.ply");
+        if (REFINE && mf.exists()) {
+            try {
+                double[] up = vol != null && vol.length >= 7 ? new double[]{vol[4], vol[5], vol[6]} : null;
+                liveNote = "уточняю модель по кадрам (минута-две)…";
+                refNote = new Refine(this, dir, st -> liveNote = "уточняю модель: " + st).run(up);
+            } catch (Throwable t) {
+                refNote = "уточнение: ошибка " + t;
+            }
+        }
+        refining = false;
+        // в папку скана — модель (уточнённая, если вышла); журнал, кадры и прочее для разбора упакует writeMeta
+        boolean model = false, refined = rf.exists();
+        File best = refined ? rf : mf;
+        if (best.exists() && saveFile(path, name + "_model.ply", best)) model = true;
         final String msg = (model ? "Скан " + name + " сохранён: Загрузки/Scan3D/" + name + "\n"
+                + (refined ? "Модель уточнена по кадрам. " : REFINE ? "Модель — живая (уточнить не вышло). " : "")
                 + "Посмотреть и отправить — кнопка «Сканы»."
-                : "Модель не получилась — журнал в Загрузки/Scan3D/" + name + "/" + name + "_razbor.zip") + "\n" + sum + anchorNote;
+                : "Модель не получилась — журнал в Загрузки/Scan3D/" + name + "/" + name + "_razbor.zip") + "\n" + sum + anchorNote
+                + (refNote.isEmpty() ? "" : "\n" + refNote);
         liveSaved = msg;
         liveNote = "";
     }

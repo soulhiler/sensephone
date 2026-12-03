@@ -1208,6 +1208,11 @@ std::string Engine::finish() {
         if (!err[0].empty())
             logf("проверка осей гироскопа (расхождение с картинкой, медиана): 0° %.2f, 90° %.2f, 180° %.2f, 270° %.2f — взяты %d°",
                  medianOf(err[0]), medianOf(err[1]), medianOf(err[2]), medianOf(err[3]), axis_ * 90);
+        {
+            V3 up;
+            { std::lock_guard<std::mutex> l(sm_); up = upW_; }
+            logf("верх мира: %.4f %.4f %.4f (система слежения; для уточнения после съёмки)", up.x, up.y, up.z);
+        }
     }
     Status s = status();
     std::string saved;

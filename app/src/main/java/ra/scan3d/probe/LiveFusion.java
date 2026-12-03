@@ -172,6 +172,23 @@ final class LiveFusion {
         }
     }
 
+    /** Ход уточнения: сколько кадров из скольких уже пересчитано. */
+    interface RefineProgress {
+        void step(int done, int total);
+    }
+
+    /**
+     * Уточнение модели после съёмки (см. lf_refine.h): положения ключевых кадров — по самим кадрам (poses — по строке
+     * «id, R 9 чисел, центр 3 числа»), глубина каждого кадра и модель — заново. Модель — в outPly, если получилась;
+     * возвращает отчёт. Минута-две; вызывать не из потока экрана.
+     */
+    static String refine(String kfDir, String log, String poses, String outPly, int threads, double[] up, RefineProgress p) {
+        if (!available) return "уточнение: нет библиотеки (" + loadError + ")";
+        return nRefine(kfDir, log, poses, outPly, threads, up, p);
+    }
+
+    private static native String nRefine(String kfDir, String log, String poses, String out, int threads, double[] up,
+                                         RefineProgress p);
     private static native long nCreate(int w, int h, double fx, double fy, double cx, double cy, double focusM,
                                        double expNs, int orient, String dir, int volN, int threads, boolean anchors);
     private static native void nAnchorPhoto(long h, int id, long t);

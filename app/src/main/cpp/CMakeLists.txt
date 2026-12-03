@@ -9,7 +9,7 @@ add_library(scan3dlive SHARED
         lf_image.cpp
         lf_geom.cpp
         lf_dense.cpp lf_align.cpp
-        lf_engine.cpp
+        lf_engine.cpp lf_refine.cpp
         lf_jni.cpp)
 
 target_compile_options(scan3dlive PRIVATE -O3 -fno-strict-aliasing -Wall -Wno-sign-compare)
