@@ -51,7 +51,14 @@
             android:exported="false"
             android:label="Scan3D облако"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
-        <!-- зонд камеры: открывается кнопкой «Зонд» -->
+        <!-- настройки и «О программе» (с 0.22): кнопка «Настройки» на экране съёмки -->
+        <activity
+            android:name=".SettingsActivity"
+            android:exported="false"
+            android:label="Scan3D настройки"
+            android:screenOrientation="portrait"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
+        <!-- зонд камеры: открывается из «Настроек» -->
         <activity
             android:name=".MainActivity"
             android:exported="false"

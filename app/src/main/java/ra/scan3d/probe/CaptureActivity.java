@@ -85,8 +85,6 @@ public class CaptureActivity extends Activity implements SensorEventListener {
     // поправкой, а поправка по снимкам считает только положение камеры, не ошибку самой карты. На проверочной сцене
     // вместе они дают хуже, чем приложение одно (форма 0.37 против 0.30 мм). Код оставлен для следующих опытов.
     private static final boolean ANCHORS = false;
-    /** После «Стоп» — уточнить модель: положения кадров по самим кадрам, глубина и модель заново (0.21, Г-8). */
-    private static final boolean REFINE = true;
     private volatile boolean refining;   // идёт уточнение прошлой съёмки — новую не начинать (мешали бы друг другу)
     private static final long STILL_WINDOW_NS = 120_000_000L; // сколько телефон должен быть спокоен перед снимком
     private static final String CAM = "0";
@@ -107,7 +105,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
     private volatile boolean photosOn = false; // снимки для точного расчёта вдобавок к живой модели
     private volatile LiveFusion anchorLf;       // живая модель, которой отдаём положения снимков-якорей
     private volatile boolean anchorsThisScan;   // в этой съёмке снимки служат якорями живой модели
-    private Button bPhotos, bStudy;
+    private Button bStudy;
     private boolean studyOn;
     private volatile String liveNote = "";
     private TextView status;
@@ -262,8 +260,6 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         bShot.setText("Снимок");
         bTorch = new Button(this);
         bTorch.setText("Фонарик");
-        Button bProbe = new Button(this);
-        bProbe.setText("Зонд");
         Button bScans = new Button(this);
         bScans.setText("Сканы");
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
@@ -279,8 +275,8 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         LinearLayout row2 = new LinearLayout(this);
         Button bProcess = new Button(this);
         bProcess.setText("Расчёт");
-        bPhotos = new Button(this);
-        bPhotos.setText("Фото: нет");
+        Button bSettings = new Button(this);
+        bSettings.setText("Настройки");
         bStudy = new Button(this);
         bStudy.setText("Цвет");
         bStudy.setOnClickListener(v -> {
@@ -290,18 +286,12 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         });
         bStudy.setEnabled(LiveFusion.available);
         row2.addView(bProcess, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        row2.addView(bPhotos, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         row2.addView(bStudy, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        row2.addView(bProbe, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        if (!LiveFusion.available) {
-            photosOn = true; // без своей библиотеки остаётся только съёмка снимками
-            bPhotos.setText("Фото: да");
-            bPhotos.setEnabled(false);
-        }
-        bPhotos.setOnClickListener(v -> {
+        row2.addView(bSettings, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        // всё, что выбирается до съёмки (снимки во время съёмки, уточнение, калибровка, зонд, «О программе»), — там
+        bSettings.setOnClickListener(v -> {
             if (scanning) return;
-            photosOn = !photosOn;
-            bPhotos.setText(photosOn ? "Фото: да" : "Фото: нет");
+            startActivity(new Intent(this, SettingsActivity.class));
         });
         root.addView(row2);
         bProcess.setOnClickListener(v -> {
@@ -329,7 +319,6 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             bTorch.setText(torch ? "Фонарик ✓" : "Фонарик");
             camH.post(this::startAutoPreview);
         });
-        bProbe.setOnClickListener(v -> startActivity(new Intent(this, MainActivity.class)));
         writer.execute(this::moveOldDebug);
 
         // один поток камеры и один поток датчиков на всё время жизни экрана: закрытие и открытие камеры
@@ -369,6 +358,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        if (!scanning) photosOn = !LiveFusion.available || AppPrefs.photos(this);
         if (live3d != null) live3d.onResume();
         if (liveMesh != null) liveMesh.onResume();
         Sensor g = sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
@@ -392,7 +382,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             final String path = scanPath, name = scanName;
             final LiveFusion f = lf;
             lf = null;
-            if (f != null && REFINE) refining = true;
+            if (f != null && AppPrefs.refine(this)) refining = true;
             writer.execute(() -> {
                 try {
                     if (f != null) finishLive(f, path, name);
@@ -721,7 +711,6 @@ public class CaptureActivity extends Activity implements SensorEventListener {
                 liveMesh.setSource(lfn::pose);
                 liveMesh.setFollow(true);
                 liveMesh.setVisibility(android.view.View.VISIBLE);
-                bPhotos.setEnabled(false);
             });
         } else {
             anchorsThisScan = false;
@@ -769,7 +758,6 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         ui.post(() -> {
             bStart.setText("Стоп");
             bTorch.setEnabled(false);
-            bPhotos.setEnabled(false);
         });
     }
 
@@ -779,14 +767,13 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         ui.post(() -> {
             bStart.setText("Старт");
             bTorch.setEnabled(true);
-            bPhotos.setEnabled(LiveFusion.available);
         });
         // даём долететь снимку, который мог быть в пути, затем пишем описание съёмки
         final String path = scanPath, name = scanName;
         final LiveFusion f = lf;
         lf = null; // кадры больше не идут в модель
         if (f != null) liveNote = "достраиваю модель и сохраняю…";
-        if (f != null && REFINE) refining = true;   // до уточнения новую съёмку не начинать
+        if (f != null && AppPrefs.refine(this)) refining = true;   // до уточнения новую съёмку не начинать
         writer.execute(() -> {
             try {
                 if (f != null) finishLive(f, path, name);
@@ -1234,7 +1221,10 @@ public class CaptureActivity extends Activity implements SensorEventListener {
                             + "Кнопка «Цвет»/«Изучено»: красное — смотрели мало, зелёное — достаточно. "
                             + "Чем дольше и ближе смотрите на место, тем точнее там форма и цвет.\n"
                             + "5. «Сканы» — готовые модели: посмотреть, отправить почтой или в мессенджер, удалить.\n"
-                            + "6. Снимки для точного «Расчёта» — по желанию: кнопка «Снимок» или «Фото: да» (сам каждые 10°).\n"
+                            + "6. Снимки для точного «Расчёта» — по желанию: кнопка «Снимок» или в «Настройках» — «Снимки во время "
+                            + "съёмки» (сам каждые 10°).\n"
+                            + "7. «Настройки» — снимки во время съёмки, уточнение после «Стоп», калибровка, зонд, «Навести порядок», "
+                            + "«О программе» с версией.\n"
                             + "Папка скана — Загрузки/Scan3D/<номер_дата_время>: модель, архив для разбора и снимки, если были.\n");
                     if (!liveSaved.isEmpty()) s.append('\n').append(liveSaved).append('\n');
                 } else {
@@ -1399,7 +1389,8 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         // уточнение: положения кадров по самим кадрам, глубина и модель заново; живая модель уходит в архив разбора
         String refNote = "";
         File rf = new File(dir, "refined_model.ply");
-        if (REFINE && model) {
+        final boolean doRefine = AppPrefs.refine(this);
+        if (doRefine && model) {
             try {
                 double[] up = vol != null && vol.length >= 7 ? new double[]{vol[4], vol[5], vol[6]} : null;
                 liveNote = "уточняю модель по кадрам (минута-две)…";
@@ -1412,7 +1403,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         // уточнённая модель — на место живой (тот же файл); журнал, кадры и прочее для разбора упакует writeMeta
         boolean refined = model && rf.exists() && rewrite(mu, rf);
         final String msg = (model ? "Скан " + name + " сохранён: Загрузки/Scan3D/" + name + "\n"
-                + (refined ? "Модель уточнена по кадрам. " : REFINE ? "Модель — живая (уточнить не вышло). " : "")
+                + (refined ? "Модель уточнена по кадрам. " : doRefine ? "Модель — живая (уточнить не вышло). " : "")
                 + "Посмотреть и отправить — кнопка «Сканы»."
                 : "Модель не получилась — журнал в Загрузки/Scan3D/" + name + "/" + name + "_razbor.zip") + "\n" + sum + anchorNote
                 + (refNote.isEmpty() ? "" : "\n" + refNote);

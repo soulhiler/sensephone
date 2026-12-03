@@ -94,11 +94,6 @@ public class ProcessActivity extends Activity {
         hint.setText("Нажмите на съёмку (сверху — последняя). Во время расчёта не уходите с этого экрана — телефон будет тёплым.");
         hint.setTextSize(12);
         root.addView(hint);
-        Button bClean = new Button(this);
-        bClean.setAllCaps(false);
-        bClean.setText("Навести порядок: всё в Загрузки/Scan3D, снимки — архивами");
-        bClean.setOnClickListener(v -> askCleanGallery());
-        root.addView(bClean);
 
         ScrollView listScroll = new ScrollView(this);
         list = new LinearLayout(this);
@@ -129,6 +124,8 @@ public class ProcessActivity extends Activity {
             log("В этой сборке нет программ расчёта (OpenMVG). Они появятся в следующей сборке.");
         }
         loadScans();
+        // «Навести порядок» (с 0.22 — кнопка в «Настройках»): открывает этот экран и сразу спрашивает про уборку
+        if (getIntent().getBooleanExtra(EXTRA_CLEAN, false)) askCleanGallery();
     }
 
     @Override
@@ -471,6 +468,7 @@ public class ProcessActivity extends Activity {
     // ================================================================ уборка галереи
 
     private static final int REQ_DELETE = 41;
+    static final String EXTRA_CLEAN = "clean";
 
     private void askCleanGallery() {
         if (busy) return;
