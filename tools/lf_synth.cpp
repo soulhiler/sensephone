@@ -283,6 +283,19 @@ int main(int argc, char** argv) {
         se2 += dot(d, d);
         n++;
     }
+    // масштаб слежения по времени: длина пути по слежению / по правде, окнами по 2 с
+    if (std::getenv("LF_SCALET")) {
+        std::printf("масштаб слежения по времени (путь слежения / путь правды):");
+        size_t i0 = 0;
+        for (size_t i = 1; i < pairs.size(); i++) {
+            if (i - i0 < 60 && i + 1 < pairs.size()) continue;
+            double le = 0, lg = 0;
+            for (size_t j = i0 + 1; j <= i; j++) { le += norm(pairs[j].first - pairs[j - 1].first); lg += norm(pairs[j].second - pairs[j - 1].second); }
+            std::printf(" %.3f", lg > 1e-6 ? le / lg : 0.0);
+            i0 = i;
+        }
+        std::printf("\n");
+    }
     std::printf("траектория: положений %d, ошибка %.1f мм (после подгонки масштаба ×%.3f — %.1f мм)\n", n,
                 n ? 1000 * std::sqrt(se / n) : -1.0, sbest, n ? 1000 * std::sqrt(se2 / n) : -1.0);
 

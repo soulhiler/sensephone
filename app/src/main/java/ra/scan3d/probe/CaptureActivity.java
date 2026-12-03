@@ -46,7 +46,6 @@ import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -54,15 +53,14 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.zip.Deflater;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipOutputStream;
 
 /**
  * Съёмка для сканера: основная камера (0) с закреплёнными яркостью, фокусом и цветом, стабилизатор выключен.
@@ -87,8 +85,6 @@ public class CaptureActivity extends Activity implements SensorEventListener {
     // поправкой, а поправка по снимкам считает только положение камеры, не ошибку самой карты. На проверочной сцене
     // вместе они дают хуже, чем приложение одно (форма 0.37 против 0.30 мм). Код оставлен для следующих опытов.
     private static final boolean ANCHORS = false;
-    // Данные для разбора (журнал, кадры, глубины) лежат в папке приложения, не в Загрузках; хранятся последние столько съёмок.
-    static final int KEEP_DEBUG = 3;
     private static final long STILL_WINDOW_NS = 120_000_000L; // сколько телефон должен быть спокоен перед снимком
     private static final String CAM = "0";
     private static final int REQ_CAMERA = 1;
@@ -149,7 +145,6 @@ public class CaptureActivity extends Activity implements SensorEventListener {
     // Снимки съёмки сначала ложатся в папку приложения, а в конце — одним архивом photos.zip в Загрузки:
     // отдельные JPEG в Загрузках галерея показывает как фотографии и засоряется ими.
     private volatile File photoDir;
-    private volatile File debugDir;   // files/scans/<съёмка> — данные для разбора этой съёмки
     private volatile int shots, blurred;
     private final StringBuilder framesCsv = new StringBuilder();
     private final StringBuilder gyroCsv = new StringBuilder();
@@ -328,6 +323,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             camH.post(this::startAutoPreview);
         });
         bProbe.setOnClickListener(v -> startActivity(new Intent(this, MainActivity.class)));
+        writer.execute(this::moveOldDebug);
 
         // один поток камеры и один поток датчиков на всё время жизни экрана: закрытие и открытие камеры
         // идут строго по очереди, даже если быстро уйти с экрана и вернуться
@@ -388,8 +384,8 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             final LiveFusion f = lf;
             lf = null;
             writer.execute(() -> {
-                writeMeta(path, name, 0);
                 if (f != null) finishLive(f, path, name);
+                writeMeta(path, name, 0);
             });
         }
         sm.unregisterListener(this);
@@ -664,18 +660,22 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         lockedIso = (int) Math.max(isoR == null ? 50 : isoR.getLower(), Math.min(pl[1], isoR == null ? ISO_MAX : isoR.getUpper()));
         dark = pl[2] == 1;
         lockedFocus = f;
-        scanName = "scan_" + MainActivity.stamp();
+        scanName = nextScanName();
         scanPath = "Download/Scan3D/" + scanName;
         photoDir = new File(getFilesDir(), "photos/" + scanName);
         //noinspection ResultOfMethodCallIgnored
         photoDir.mkdirs();
-        debugDir = new File(getFilesDir(), "scans/" + scanName);
-        //noinspection ResultOfMethodCallIgnored
-        debugDir.mkdirs();
         liveSaved = "";
         if (LiveFusion.available) {
             File root = new File(getFilesDir(), "live");
-            deleteRec(root); // прошлые рабочие файлы уже скопированы в Загрузки
+            // рабочие папки прошлых съёмок: после того как поток записи упакует их архивы (он идёт по очереди)
+            final String keepName = scanName;
+            writer.execute(() -> {
+                for (String sub : new String[]{"live", "photos"}) {
+                    File[] l = new File(getFilesDir(), sub).listFiles();
+                    if (l != null) for (File d : l) if (!d.getName().equals(keepName)) deleteRec(d);
+                }
+            });
             File dir = new File(root, scanName);
             dir.mkdirs();
             double focusM = lockedFocus > 0.05f ? 1.0 / lockedFocus : 0;
@@ -955,7 +955,6 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             } catch (InterruptedException ignored) {
             }
         }
-        packPhotos(path, name);
         String frames, gyro;
         synchronized (framesCsv) {
             frames = framesCsv.toString();
@@ -967,49 +966,100 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         String cams = "# COLMAP cameras.txt: номинальная калибровка из камеры телефона (не измерена)\n"
                 + "# CAMERA_ID MODEL WIDTH HEIGHT fx fy cx cy\n"
                 + String.format(Locale.US, "1 PINHOLE %d %d %.3f %.3f %.3f %.3f\n", jpegSize.getWidth(), jpegSize.getHeight(), fx, fy, cx, cy);
-        String info = "Scan3D съёмка\n"
+        String info = "Scan3D съёмка " + name + "\n"
                 + "телефон: " + Build.MANUFACTURER + " " + Build.MODEL + ", Android " + Build.VERSION.RELEASE + "\n"
                 + "камера: " + CAM + " (основная), снимки " + jpegSize + ", стабилизатор выкл\n"
                 + String.format(Locale.US, "выдержка %.2f мс, ISO %d, фокус %.3f дптр (около %s), фонарик %s\n",
                 lockedExp / 1e6, lockedIso, lockedFocus, distCm(lockedFocus), torch ? "вкл" : "выкл")
                 + (dark ? "ВНИМАНИЕ: света было мало, снимки темнее нормы\n" : "")
                 + String.format(Locale.US, "шаг поворота %.0f°, допустимый смаз %.1f пкс\n", STEP_DEG, BLUR_MAX_PX)
-                + "снимков: " + n + ", из них смазанных: " + bl + " (их можно удалить — см. frames.csv, столбец blur_px)\n"
-                + "photos.zip — сами снимки (одним архивом, чтобы не засорять галерею)\n"
-                + "frames.csv — по снимку: время, выдержка, ISO, фокус, мотор фокуса, смаз, ориентация телефона\n"
-                + "gyro.csv — все замеры гироскопа (рад/с) по тем же часам, что и снимки\n";
-        // для разбора — всегда в папку приложения (маленькие)
-        File dd = new File(getFilesDir(), "scans/" + name);
-        if (dd.isDirectory()) {
-            writeFile(new File(dd, "frames.csv"), frames.getBytes(StandardCharsets.UTF_8));
-            writeFile(new File(dd, "gyro.csv"), gyro.getBytes(StandardCharsets.UTF_8));
-            writeFile(new File(dd, "scan.txt"), info.getBytes(StandardCharsets.UTF_8));
+                + "снимков: " + n + ", из них смазанных: " + bl + "\n"
+                + "В папке скана: <скан>_model.ply — модель; <скан>_razbor.zip — для разбора (журнал, путь камеры, кадры с\n"
+                + "глубинами, гироскоп, это описание); <скан>_photos.zip — снимки с frames.csv и cameras.txt (если снимали).\n";
+        String err = null;
+        // снимки — одним архивом, вместе с их описанием и калибровкой (их читает «Расчёт»)
+        File pd = new File(getFilesDir(), "photos/" + name);
+        File[] ph = pd.listFiles((d, nm) -> nm.startsWith("img_") && nm.endsWith(".jpg"));
+        if (ph != null && ph.length > 0) {
+            Arrays.sort(ph);
+            List<Zips.Item> items = new ArrayList<>();
+            items.add(Zips.Item.text("frames.csv", frames));   // первыми: список читает их, не листая снимки
+            items.add(Zips.Item.text("cameras.txt", cams));
+            for (File f : ph) items.add(Zips.Item.file(f.getName(), f));
+            String e = Zips.toDownloads(this, path, name + "_photos.zip", items);
+            if (e != null) err = "снимки не сохранены: " + e;
         }
-        // в Загрузки — только если были снимки: они нужны «Расчёту» (с описанием и калибровкой)
-        if (n > 0) {
-            save(path, "frames.csv", "application/octet-stream", frames.getBytes(StandardCharsets.UTF_8));
-            save(path, "gyro.csv", "application/octet-stream", gyro.getBytes(StandardCharsets.UTF_8));
-            save(path, "cameras.txt", "text/plain", cams.getBytes(StandardCharsets.UTF_8));
-            save(path, "scan.txt", "text/plain", info.getBytes(StandardCharsets.UTF_8));
-            ui.post(() -> lastShotNote = "Снимки: Загрузки/Scan3D/" + name + " — " + n + ", смазанных " + bl);
+        deleteRec(pd);
+        // всё для разбора — одним архивом: описание, гироскоп, а при живой модели — журнал, путь камеры, точки
+        // слежения и кадры с глубинами (кадры — JPEG)
+        File work = new File(getFilesDir(), "live/" + name);
+        List<Zips.Item> rz = new ArrayList<>();
+        rz.add(Zips.Item.text("scan.txt", info));
+        rz.add(Zips.Item.text("gyro.csv", gyro));
+        if (n > 0) rz.add(Zips.Item.text("frames.csv", frames));
+        for (String fn : new String[]{"live_log.txt", "trajectory.csv", "track_points.ply", "anchors_cameras.json"})
+            rz.add(Zips.Item.file(fn, new File(work, fn)));
+        File[] kf = new File(work, "kf").listFiles();
+        if (kf != null) {
+            Arrays.sort(kf);
+            for (File f : kf) rz.add(f.getName().endsWith(".ppm") ? Zips.Item.frame("kf/" + f.getName(), f) : Zips.Item.file("kf/" + f.getName(), f));
         }
+        String e2 = Zips.toDownloads(this, path, name + "_razbor.zip", rz);
+        if (e2 != null) err = (err == null ? "" : err + "; ") + "архив для разбора не сохранён: " + e2;
+        deleteRec(work);
+        if (err != null) camError = err;
+        ui.post(() -> lastShotNote = n > 0 ? "Снимков " + n + ", смазанных " + bl : "");
     }
 
-    private static boolean writeFile(File f, byte[] data) {
-        try (FileOutputStream os = new FileOutputStream(f)) {
-            os.write(data);
-            return true;
-        } catch (Throwable t) {
-            return false;
-        }
+    /** Имя папки скана: номер по порядку, дата, время — «013_03.12.2026_09-30». */
+    private String nextScanName() {
+        android.content.SharedPreferences sp = getSharedPreferences("scans", MODE_PRIVATE);
+        int no = sp.getInt("last_no", -1);
+        if (no < 0) no = countScanFolders(); // первый раз — продолжаем счёт уже сделанных сканов
+        no++;
+        sp.edit().putInt("last_no", no).apply();
+        return String.format(Locale.US, "%03d_%s", no, new java.text.SimpleDateFormat("dd.MM.yyyy_HH-mm", Locale.US).format(new java.util.Date()));
     }
 
-    /** Оставить данные для разбора только у последних keep съёмок (по имени — в нём дата и время). */
-    static void pruneDebug(Context c, int keep) {
-        File[] l = new File(c.getFilesDir(), "scans").listFiles(File::isDirectory);
-        if (l == null || l.length <= keep) return;
-        Arrays.sort(l, (a, b) -> b.getName().compareTo(a.getName()));
-        for (int i = Math.max(0, keep); i < l.length; i++) deleteRec(l[i]);
+    /** Сколько папок сканов уже есть в Загрузки/Scan3D (видны приложению). */
+    private int countScanFolders() {
+        java.util.Set<String> names = new java.util.HashSet<>();
+        try (android.database.Cursor c = getContentResolver().query(MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                new String[]{MediaStore.MediaColumns.RELATIVE_PATH}, MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?",
+                new String[]{"Download/Scan3D/%"}, null)) {
+            while (c != null && c.moveToNext()) {
+                String[] parts = c.getString(0).split("/");
+                if (parts.length >= 3 && !parts[2].equals("probe")) names.add(parts[2]);
+            }
+        } catch (Throwable ignored) {
+        }
+        return names.size();
+    }
+
+    /**
+     * В 0.18 данные для разбора лежали в папке приложения (files/scans/<скан>). Переложить их архивом
+     * <скан>_razbor.zip в папку скана в Загрузках — всё по съёмке в одном месте. Выполняется в потоке записи.
+     */
+    private void moveOldDebug() {
+        File[] dirs = new File(getFilesDir(), "scans").listFiles(File::isDirectory);
+        if (dirs == null || dirs.length == 0) return;
+        int moved = 0;
+        for (File d : dirs) {
+            String name = d.getName();
+            List<Zips.Item> rz = new ArrayList<>();
+            for (String fn : new String[]{"scan.txt", "gyro.csv", "frames.csv", "live_log.txt", "trajectory.csv"})
+                rz.add(Zips.Item.file(fn, new File(d, fn)));
+            rz.add(Zips.Item.file("track_points.ply", new File(d, "live_points.ply"))); // в 0.18 так назывались точки слежения
+            rz.add(Zips.Item.zipContents("kf", new File(d, "live_kf.zip")));
+            if (Zips.toDownloads(this, "Download/Scan3D/" + name, name + "_razbor.zip", rz) == null) {
+                deleteRec(d);
+                moved++;
+            }
+        }
+        if (moved > 0) {
+            final int m = moved;
+            ui.post(() -> lastShotNote = "Данные для разбора прежних сканов (" + m + ") переложены в их папки в Загрузки/Scan3D.");
+        }
     }
 
     private void save(String relPath, String name, String mime, byte[] data) {
@@ -1135,8 +1185,8 @@ public class CaptureActivity extends Activity implements SensorEventListener {
                             + "Кнопка «Цвет»/«Изучено»: красное — смотрели мало, зелёное — достаточно. "
                             + "Чем дольше и ближе смотрите на место, тем точнее там форма и цвет.\n"
                             + "5. «Сканы» — готовые модели: посмотреть, отправить почтой или в мессенджер, удалить.\n"
-                            + "6. Снимки для точного «Расчёта» — по желанию: кнопка «Снимок» или «Фото: да» (сам каждые 10°). "
-                            + "Без снимков в Загрузки ложатся только модель и облако точек.\n");
+                            + "6. Снимки для точного «Расчёта» — по желанию: кнопка «Снимок» или «Фото: да» (сам каждые 10°).\n"
+                            + "Папка скана — Загрузки/Scan3D/<номер_дата_время>: модель, архив для разбора и снимки, если были.\n");
                     if (!liveSaved.isEmpty()) s.append('\n').append(liveSaved).append('\n');
                 } else {
                     s.append("\nКАК СНИМАТЬ\n"
@@ -1248,7 +1298,12 @@ public class CaptureActivity extends Activity implements SensorEventListener {
                 if (!live.awaitIdle(120000)) anchorNote = "\nрасчёт по снимкам не успел — модель без последних якорей";
                 File cj = live.camerasJson();
                 byte[] data = cj != null && cj.exists() ? readAll(cj) : null;
-                if (data != null) save(path, "anchors_cameras.json", "application/json", data);
+                if (data != null) {
+                    try (FileOutputStream os = new FileOutputStream(new File(f.dir, "anchors_cameras.json"))) {
+                        os.write(data);
+                    } catch (Throwable ignored) {
+                    }
+                }
             }
             sum = f.finish();
             if (f == anchorLf) anchorLf = null;
@@ -1261,33 +1316,14 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             liveMesh.setFollow(false); // после остановки — облёт готовой модели
         });
         File dir = new File(f.dir);
-        // В Загрузки — только то, что нужно человеку: модель (сетка) и облако точек слежения. Имя файла с датой
-        // съёмки — чтобы отправленный файл было не спутать с другими.
+        // в папку скана — модель; журнал, кадры и прочее для разбора упакует writeMeta одним архивом
         boolean model = false;
-        File mf = new File(dir, "live_model.ply"), pf = new File(dir, "live_points.ply");
+        File mf = new File(dir, "live_model.ply");
         if (mf.exists() && saveFile(path, name + "_model.ply", mf)) model = true;
-        if (pf.exists()) saveFile(path, name + "_points.ply", pf);
-        // Остальное — для разбора, в папку приложения (последние KEEP_DEBUG съёмок): журнал, путь камеры, кадры
-        // с глубинами (одним архивом) и копии модели.
-        File dd = new File(getFilesDir(), "scans/" + name);
-        //noinspection ResultOfMethodCallIgnored
-        dd.mkdirs();
-        for (String n : new String[]{"live_model.ply", "live_points.ply", "trajectory.csv", "live_log.txt"}) {
-            File fl = new File(dir, n);
-            //noinspection ResultOfMethodCallIgnored
-            if (fl.exists()) fl.renameTo(new File(dd, n));
-        }
-        File[] kf = new File(dir, "kf").listFiles();
-        if (kf != null && kf.length > 0) {
-            java.util.Arrays.sort(kf);
-            zipTo(new File(dd, "live_kf.zip"), kf);
-        }
         f.release();
-        deleteRec(dir);
-        pruneDebug(this, KEEP_DEBUG);
-        final String msg = (model ? "Модель сохранена: Загрузки/Scan3D/" + name + "/" + name + "_model.ply\n"
+        final String msg = (model ? "Скан " + name + " сохранён: Загрузки/Scan3D/" + name + "\n"
                 + "Посмотреть и отправить — кнопка «Сканы»."
-                : "Модель не получилась — журнал в «Сканы» → «Для разбора».") + "\n" + sum + anchorNote;
+                : "Модель не получилась — журнал в Загрузки/Scan3D/" + name + "/" + name + "_razbor.zip") + "\n" + sum + anchorNote;
         liveSaved = msg;
         liveNote = "";
     }
@@ -1314,28 +1350,6 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         }
     }
 
-    /** Файлы — одним zip в папку приложения (кадры PPM/PGM хорошо жмутся). */
-    private static boolean zipTo(File out, File[] files) {
-        try (ZipOutputStream z = new ZipOutputStream(new BufferedOutputStream(new FileOutputStream(out), 1 << 16))) {
-            z.setLevel(Deflater.BEST_SPEED);
-            byte[] buf = new byte[1 << 16];
-            for (File f : files) {
-                z.putNextEntry(new ZipEntry(f.getName()));
-                try (InputStream in = new FileInputStream(f)) {
-                    int r;
-                    while ((r = in.read(buf)) > 0) z.write(buf, 0, r);
-                }
-                z.closeEntry();
-            }
-            z.finish();
-            return true;
-        } catch (Throwable t) {
-            //noinspection ResultOfMethodCallIgnored
-            out.delete();
-            return false;
-        }
-    }
-
     private static byte[] readAll(File f) {
         try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
             byte[] b = new byte[(int) f.length()];
@@ -1357,58 +1371,6 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             os.write(img);
             return true;
         } catch (Throwable t) {
-            return false;
-        }
-    }
-
-    /** Снимки съёмки из папки приложения — одним архивом в Загрузки; не вышло — по одному, как раньше. */
-    private void packPhotos(String path, String name) {
-        File pd = new File(getFilesDir(), "photos/" + name);
-        File[] ph = pd.listFiles((d, n) -> n.startsWith("img_") && n.endsWith(".jpg"));
-        if (ph == null || ph.length == 0) {
-            deleteRec(pd);
-            return;
-        }
-        Arrays.sort(ph);
-        if (saveZip(path, "photos.zip", ph, false)) {
-            deleteRec(pd);
-            return;
-        }
-        for (File f : ph) {
-            byte[] d = readAll(f);
-            if (d != null) save(path, f.getName(), "image/jpeg", d);
-        }
-        deleteRec(pd);
-    }
-
-    /** Файлы — одним zip в Загрузки. deflate: сжимать (кадры PPM/PGM жмутся; JPEG — нет, его просто складываем). */
-    private boolean saveZip(String relPath, String name, File[] files, boolean deflate) {
-        try {
-            ContentValues v = new ContentValues();
-            v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
-            v.put(MediaStore.MediaColumns.MIME_TYPE, "application/zip");
-            v.put(MediaStore.MediaColumns.RELATIVE_PATH, relPath);
-            Uri u = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
-            if (u == null) throw new java.io.IOException("Загрузки не приняли файл");
-            try (OutputStream os = getContentResolver().openOutputStream(u)) {
-                if (os == null) throw new java.io.IOException("нет потока записи");
-                ZipOutputStream z = new ZipOutputStream(new BufferedOutputStream(os, 1 << 16));
-                z.setLevel(deflate ? Deflater.BEST_SPEED : Deflater.NO_COMPRESSION);
-                byte[] buf = new byte[1 << 16];
-                for (File f : files) {
-                    z.putNextEntry(new ZipEntry(f.getName()));
-                    try (InputStream in = new FileInputStream(f)) {
-                        int r;
-                        while ((r = in.read(buf)) > 0) z.write(buf, 0, r);
-                    }
-                    z.closeEntry();
-                }
-                z.finish();
-                z.flush();
-            }
-            return true;
-        } catch (Throwable t) {
-            camError = "не сохранён " + name + ": " + t;
             return false;
         }
     }

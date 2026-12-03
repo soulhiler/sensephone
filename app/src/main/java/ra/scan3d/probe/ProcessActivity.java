@@ -149,15 +149,17 @@ public class ProcessActivity extends Activity {
     private void loadScans() {
         list.removeAllViews();
         List<String> scans = new ArrayList<>();
+        // сканы со снимками: снимки одним архивом (…_photos.zip, с 0.19 вместе с frames.csv) или frames.csv рядом (раньше)
         String[] proj = {MediaStore.MediaColumns.RELATIVE_PATH};
         try (Cursor c = getContentResolver().query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, proj,
-                MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ? AND " + MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ? || '%'",
-                new String[]{"Download/Scan3D/scan%", "frames.csv"},
+                MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ? AND (" + MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ? || '%' OR "
+                        + MediaStore.MediaColumns.DISPLAY_NAME + " LIKE '%photos.zip')",
+                new String[]{"Download/Scan3D/%", "frames.csv"},
                 MediaStore.MediaColumns.DATE_ADDED + " DESC")) {
             while (c != null && c.moveToNext()) {
-                String rel = c.getString(0);
-                String name = rel.replaceAll("/+$", "");
-                name = name.substring(name.lastIndexOf('/') + 1);
+                String[] parts = c.getString(0).split("/");
+                if (parts.length != 3 || parts[2].equals("probe")) continue;
+                String name = parts[2];
                 if (!scans.contains(name)) scans.add(name);
             }
         } catch (Throwable t) {
@@ -173,8 +175,7 @@ public class ProcessActivity extends Activity {
             Button b = new Button(this);
             b.setAllCaps(false);
             int[] cnt = countShots(s);
-            b.setText(s.replace("scan_", "").replaceFirst("(\\d{4})(\\d{2})(\\d{2})_(\\d{2})(\\d{2})(\\d{2})", "$3.$2 $4:$5")
-                    + "  —  снимков " + cnt[0] + ", резких " + cnt[1] + (cnt[1] < MIN_SHOTS ? "  (мало)" : ""));
+            b.setText(ScansActivity.title(s) + "  —  снимков " + cnt[0] + ", резких " + cnt[1] + (cnt[1] < MIN_SHOTS ? "  (мало)" : ""));
             b.setOnClickListener(v -> {
                 if (busy) return;
                 busy = true;
@@ -204,7 +205,7 @@ public class ProcessActivity extends Activity {
         int all = 0, sharp = 0;
         try {
             Map<String, Uri> files = listFiles("Download/Scan3D/" + scan + "/");
-            for (String line : readText(files.get("frames.csv")).split("\n")) {
+            for (String line : framesText(files).split("\n")) {
                 String[] f = line.split(",");
                 if (f.length < 10 || f[0].equals("idx")) continue;
                 all++;
@@ -238,16 +239,17 @@ public class ProcessActivity extends Activity {
         File unz = new File(getFilesDir(), "unzip/" + scan);
         deleteTree(unz);
         Map<String, File> zipped = new HashMap<>();
-        if (files.containsKey("photos.zip")) {
-            log("Распаковываю снимки из photos.zip…");
+        Uri photosZip = photosZip(files);
+        if (photosZip != null) {
+            log("Распаковываю снимки…");
             if (!unz.mkdirs()) throw new Exception("не создал папку для снимков");
             try (ZipInputStream z = new ZipInputStream(new BufferedInputStream(
-                    getContentResolver().openInputStream(files.get("photos.zip")), 1 << 16))) {
+                    getContentResolver().openInputStream(photosZip), 1 << 16))) {
                 ZipEntry e;
                 byte[] buf = new byte[1 << 16];
                 while ((e = z.getNextEntry()) != null) {
                     String n = new File(e.getName()).getName(); // только имя: пути из архива не используем
-                    if (e.isDirectory() || !n.startsWith("img_")) continue;
+                    if (e.isDirectory() || !(n.startsWith("img_") || n.equals("frames.csv") || n.equals("cameras.txt"))) continue;
                     File o = new File(unz, n);
                     try (OutputStream os = new FileOutputStream(o)) {
                         int k;
@@ -262,7 +264,8 @@ public class ProcessActivity extends Activity {
         // кадры и их смаз; берутся резкие, а если резких мало — самые резкие из остальных (до 12 пкс)
         List<String> names = new ArrayList<>();
         List<Double> blurs = new ArrayList<>();
-        String frames = readText(files.get("frames.csv"));
+        String frames = files.containsKey("frames.csv") ? readText(files.get("frames.csv"))
+                : zipped.containsKey("frames.csv") ? readFile(zipped.get("frames.csv")) : "";
         for (String line : frames.split("\n")) {
             String[] f = line.split(",");
             if (f.length < 10 || f[0].equals("idx") || (!files.containsKey(f[1]) && !zipped.containsKey(f[1]))) continue;
@@ -292,7 +295,8 @@ public class ProcessActivity extends Activity {
             log("Резких (смаз до " + BLUR_MAX_PX + " пкс) только " + sharpCount + " — добавляю самые резкие из остальных.");
         }
         double fx = 3356.56, cx = 2312, cy = 1736, fullW = 4624;
-        String cams = files.containsKey("cameras.txt") ? readText(files.get("cameras.txt")) : "";
+        String cams = files.containsKey("cameras.txt") ? readText(files.get("cameras.txt"))
+                : zipped.containsKey("cameras.txt") ? readFile(zipped.get("cameras.txt")) : "";
         for (String line : cams.split("\n")) {
             String[] f = line.trim().split("\\s+");
             if (f.length >= 8 && f[0].equals("1") && f[1].equals("PINHOLE")) {
@@ -367,17 +371,20 @@ public class ProcessActivity extends Activity {
         String summary = summarize(r, done, t0);
         log("");
         log(summary);
-        String outRel = rel + "sfm/";
-        save(outRel, "cloud_and_poses.ply", new File(r, "cloud_and_poses.ply"));
-        save(outRel, "sfm_data.bin", new File(r, "sfm_data.bin"));
-        save(outRel, "cameras.json", new File(r, "cameras.json"));
-        saveBytes(outRel, "summary.txt", summary.getBytes(StandardCharsets.UTF_8));
         String logText;
         synchronized (log) {
             logText = log.toString();
         }
-        saveBytes(outRel, "log.txt", logText.getBytes(StandardCharsets.UTF_8));
-        log("Сохранено: Загрузки/Scan3D/" + scan + "/sfm/ — облако точек cloud_and_poses.ply, журнал log.txt");
+        // итог — одним архивом в папке скана: облако с положениями камеры, расчёт, итог, журнал
+        List<Zips.Item> res = new ArrayList<>();
+        res.add(Zips.Item.file("cloud_and_poses.ply", new File(r, "cloud_and_poses.ply")));
+        res.add(Zips.Item.file("sfm_data.bin", new File(r, "sfm_data.bin")));
+        res.add(Zips.Item.file("cameras.json", new File(r, "cameras.json")));
+        res.add(Zips.Item.text("summary.txt", summary));
+        res.add(Zips.Item.text("log.txt", logText));
+        String ze = Zips.toDownloads(this, rel.replaceAll("/+$", ""), scan + "_raschet.zip", res);
+        log(ze == null ? "Сохранено: Загрузки/Scan3D/" + scan + "/" + scan + "_raschet.zip — облако точек, положения камеры, журнал"
+                : "не сохранён итог: " + ze);
         final File ply = new File(r, "cloud_and_poses.ply");
         if (ply.exists()) {
             ui.post(() -> {
@@ -659,6 +666,24 @@ public class ProcessActivity extends Activity {
     }
 
     // ================================================================ файлы
+
+    /** Архив снимков скана: с 0.19 — «<скан>_photos.zip», раньше — «photos.zip». */
+    private static Uri photosZip(Map<String, Uri> files) {
+        if (files.containsKey("photos.zip")) return files.get("photos.zip");
+        for (Map.Entry<String, Uri> e : files.entrySet()) if (e.getKey().endsWith("_photos.zip")) return e.getValue();
+        return null;
+    }
+
+    /** frames.csv скана: рядом (до 0.19) или внутри архива снимков. */
+    private String framesText(Map<String, Uri> files) throws Exception {
+        if (files.containsKey("frames.csv")) return readText(files.get("frames.csv"));
+        Uri z = photosZip(files);
+        if (z == null) return "";
+        try (InputStream in = getContentResolver().openInputStream(z)) {
+            byte[] d = Zips.entry(in, "frames.csv");
+            return d == null ? "" : new String(d, StandardCharsets.UTF_8);
+        }
+    }
 
     private Map<String, Uri> listFiles(String rel) {
         Map<String, Uri> m = new LinkedHashMap<>();

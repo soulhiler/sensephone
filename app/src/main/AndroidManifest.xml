@@ -43,12 +43,6 @@
             android:exported="false"
             android:label="Scan3D модель"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
-        <!-- данные для разбора съёмки — почте и мессенджерам, только чтение и только по выданной ссылке -->
-        <provider
-            android:name=".ShareProvider"
-            android:authorities="ra.scan3d.probe.share"
-            android:exported="false"
-            android:grantUriPermissions="true" />
         <!-- просмотр облака точек -->
         <activity
             android:name=".PointCloudActivity"

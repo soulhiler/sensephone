@@ -52,6 +52,10 @@ public class ModelActivity extends Activity {
         root.addView(bColor, lp);
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             label.setPadding(24 + insets.getSystemWindowInsetLeft(), 24 + insets.getSystemWindowInsetTop(), 24, 24);
+            // кнопка — над полосой навигации, иначе её перекрывают системные кнопки
+            FrameLayout.LayoutParams l2 = (FrameLayout.LayoutParams) bColor.getLayoutParams();
+            l2.setMargins(24, 24, 24 + insets.getSystemWindowInsetRight(), 24 + insets.getSystemWindowInsetBottom());
+            bColor.setLayoutParams(l2);
             return insets;
         });
         setContentView(root);

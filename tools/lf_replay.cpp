@@ -176,18 +176,41 @@ int main(int argc, char** argv) {
     V3 vc(0, 0, 1);
     double side = 1;
     std::map<int, double> blur;
+    // Сохранённые карты глубины (до 0.18 включительно) записаны уже умноженными на масштаб поправки, с которой
+    // их вплавили. Масштаб восстанавливается по журналу: до 0.18 — поправка после последнего приложения;
+    // в 0.18 — своя поправка карты («масштаб ×» в строке карты), а у неприложившейся — сглаженная поправка
+    // дрейфа (её масштаб: s ← s^0.7 · s_карты^0.3 после каждой приложившейся). LF_RAWDEPTH=1 — не делить.
+    std::map<int, double> applied;
     {
         std::ifstream in(logf);
         std::string l;
         int cur = -1;
+        double sOld = 1, sDrift = 1;
         while (std::getline(in, l)) {
             double a, b, c, s;
             if (std::sscanf(l.c_str(), "объём: центр (%lf %lf %lf), сторона %lf", &a, &b, &c, &s) == 4) { vc = V3(a, b, c); side = s; }
             int k;
-            if (std::sscanf(l.c_str(), "глубина кадра %d:", &k) == 1) cur = k;
+            if (std::sscanf(l.c_str(), "глубина кадра %d:", &k) == 1) {
+                cur = k;
+                size_t at = l.find("; к модели: ");
+                size_t ms = l.rfind("масштаб ×");
+                const bool acc = at != std::string::npos && ms != std::string::npos && ms > at;
+                const double x = acc ? std::atof(l.c_str() + ms + std::strlen("масштаб ×")) : 0;
+                if (l.find(" парам, ") != std::string::npos || l.find("пар ") != std::string::npos) {   // 0.18
+                    if (acc && x > 0) { applied[k] = x; sDrift = std::pow(sDrift, 0.7) * std::pow(x, 0.3); }
+                    else applied[k] = sDrift;
+                } else {                                                                                  // до 0.18
+                    if (acc && x > 0) sOld = x;
+                    applied[k] = sOld;
+                }
+            }
             double wm, bp;
             if (cur >= 0 && std::sscanf(l.c_str(), "   вес взгляда: средний %lf, смаз %lf", &wm, &bp) == 2) blur[cur] = bp;
         }
+        if (std::getenv("LF_RAWDEPTH")) applied.clear();
+        double mn = 1e9, mx = 0;
+        for (auto& e : applied) { mn = std::min(mn, e.second); mx = std::max(mx, e.second); }
+        if (!applied.empty()) std::printf("масштаб, с которым карты записаны: от ×%.3f до ×%.3f — делю обратно\n", mn, mx);
     }
     Volume vol;
     vol.init(vc, side, 128);
@@ -196,6 +219,10 @@ int main(int argc, char** argv) {
     std::ifstream csv(dir + "/keyframes.csv");
     std::string line;
     std::getline(csv, line);
+    if (line.find("ti_s") != std::string::npos && !applied.empty()) {   // с 0.19 глубина записана как посчитана
+        applied.clear();
+        std::printf("карты записаны без масштаба поправки (0.19+) — делить не нужно\n");
+    }
     Sim3 corr, Ti;
     double wTypSum = 0;   // обычный вес карты — для порога «ячейку видели»
     int wTypN = 0;
@@ -246,6 +273,26 @@ int main(int argc, char** argv) {
         std::snprintf(fn, sizeof fn, "%s/kf_%04d_depth_mm.pgm", dir.c_str(), id);
         ImgF depth;
         if (!readPgm16(fn, depth)) continue;
+        if (applied.count(id) && applied[id] > 0 && applied[id] != 1.0)
+            for (float& z : depth.d) z = (float)(z / applied[id]);
+        if (const char* gs = std::getenv("LF_STEEP")) {   // опыт: убрать «перепонки» — точки с крутым скачком глубины к соседу
+            const float thr = (float)std::atof(gs);
+            ImgF d0 = depth;
+            int cut = 0;
+            for (int y = 1; y < depth.h - 1; y++)
+                for (int x = 1; x < depth.w - 1; x++) {
+                    float z = d0.at(x, y);
+                    if (z <= 0) continue;
+                    float m = 0;
+                    const float nb[4] = {d0.at(x + 1, y), d0.at(x - 1, y), d0.at(x, y + 1), d0.at(x, y - 1)};
+                    for (float zn : nb) if (zn > 0) m = std::max(m, std::fabs(zn - z));
+                    if (m > thr * z) { depth.d[(size_t)y * depth.w + x] = 0; cut++; }
+                }
+            static long long cutAll = 0, allPts = 0;
+            cutAll += cut;
+            for (float z : d0.d) allPts += z > 0;
+            if (id % 50 == 0) std::printf("   крутых точек убрано: %.1f%%\n", 100.0 * cutAll / std::max(1LL, allPts));
+        }
         K.w = depth.w;
         K.h = depth.h;
         std::vector<uint8_t> rgb;
@@ -291,12 +338,20 @@ int main(int argc, char** argv) {
             st.pairs = used;
             st.rms0 = e0;
             st.rms1 = e1;
+        } else if (n >= 4 && mode == "probe") {
+            // проба: вплавлять без поправки, а приложение только посчитать — какой шаг попросила бы карта
+            AlignParams prm;
+            alignParamsFromEnv(prm);
+            if (prm.minWRel > 0 && wTypN > 0) prm.minW = (float)std::max(0.02, prm.minWRel * wTypSum / wTypN);
+            Sim3 Tp = corr;
+            ok = alignProjective(vol, depth, K, P, Tp, prm, st, 2);
         } else if (n >= 4 && (mode == "new" || fileAlign)) {
             AlignParams prm;
             alignParamsFromEnv(prm);
             // corr — сглаженный дрейф; карта прикладывается от него и вплавляется со своей поправкой Ti,
             // а дрейф сдвигается к Ti на долю alpha (1 — как раньше: следующая карта начинает от поправки прошлой)
             if (prm.minWRel > 0 && wTypN > 0) prm.minW = (float)std::max(0.02, prm.minWRel * wTypSum / wTypN);
+            if (n < prm.scaleFrom) prm.sigScale = 1e-5;   // пока модель видна с немногих мест — масштаб не трогать
             Ti = corr;
             ok = alignProjective(vol, depth, K, P, Ti, prm, st, 2);
             if (ok) corr = blendToward(corr, Ti, prm.drift, Ti.apply(st.pc));
@@ -305,7 +360,7 @@ int main(int argc, char** argv) {
             if (!ok && skip && (std::strcmp(st.why, "слишком большой скачок") == 0 || std::strcmp(st.why, "не стало лучше") == 0)) fuse = false;
         }
         if (n >= 4 && mode != "none") (ok ? nAl : nRej)++;
-        if (!(n >= 4 && (mode == "new" || fileAlign))) Ti = corr;
+        if (!(n >= 4 && (mode == "new" || fileAlign))) Ti = corr;   // в пробе — без поправки
         if (fuse) {
             Pose Pm = Ti.mapPose(P);
             ImgF d2 = depth;

@@ -846,6 +846,9 @@ void Engine::runJob(Job& j) {
     }
     const double t1 = nowMs();
     char alignNote[320] = "";
+    Sim3 TiUsed;            // с какой поправкой карта вплавлена (для записи кадров)
+    int alignState = -1;    // −1 — не прикладывалась, 0 — не приложилась, 1 — приложилась
+    bool fusedNow = false;
     if (ok && ds.valid > 200) {
         // Сначала приложить карту к уже построенной модели (поправка дрейфа слежения: сдвиг, поворот, масштаб),
         // потом вплавлять. Иначе на втором круге уплывшие карты разрушают то, что уже построено.
@@ -875,15 +878,17 @@ void Engine::runJob(Job& j) {
                 Kd.w = depth.w;
                 Kd.h = depth.h;
                 if (alignProjective(vol_, depth, Kd, j.ref.P, T, prm, as, cfg_.threads)) {
+                    alignState = 1;
                     Ti = T;
                     corr_ = blendToward(corr_, T, prm.drift, T.apply(as.pc));
                     aligned_++;
                     std::snprintf(alignNote, sizeof alignNote, "; к модели: %.1f → %.1f мм по %d парам, шаг %.0f мм %.1f° ×%.3f, масштаб ×%.3f",
                                   as.rms0 * 1000, as.rms1 * 1000, as.pairs, as.moveMm, as.rotDeg, as.scale, Ti.s);
                 } else {
+                    alignState = 0;
                     alignRejected_++;
-                    std::snprintf(alignNote, sizeof alignNote, "; к модели не приложилась (%s; пар %d из %d, %.1f → %.1f мм)", as.why,
-                                  as.pairs, as.pts, as.rms0 * 1000, as.rms1 * 1000);
+                    std::snprintf(alignNote, sizeof alignNote, "; к модели не приложилась (%s; пар %d из %d, %.1f → %.1f мм; поправка ×%.3f)",
+                                  as.why, as.pairs, as.pts, as.rms0 * 1000, as.rms1 * 1000, corr_.s);
                 }
             }
         }
@@ -913,6 +918,8 @@ void Engine::runJob(Job& j) {
             fk.F = Ti;
             fused_.push_back(std::move(fk));
         }
+        TiUsed = Ti;
+        fusedNow = true;
         Pose Pm = Ti.mapPose(j.ref.P);
         if (Ti.s != 1.0) for (float& d : depth.d) d *= (float)Ti.s;
         Cam Kc = K_;
@@ -939,8 +946,10 @@ void Engine::runJob(Job& j) {
         if (FILE* fp = std::fopen(name, "wb")) {
             std::fprintf(fp, "P5\n%d %d\n65535\n", w, h);
             std::vector<uint8_t> b((size_t)w * h * 2);
+            // глубина — как посчитана (в масштабе слежения), без масштаба поправки
+            const double unS = fusedNow && TiUsed.s > 0 ? 1.0 / TiUsed.s : 1.0;
             for (int i = 0; i < w * h; i++) {
-                int mm = (int)std::lround(depth.d[i] * 1000);
+                int mm = (int)std::lround(depth.d[i] * unS * 1000);
                 mm = std::max(0, std::min(65535, mm));
                 b[i * 2] = (uint8_t)(mm >> 8);
                 b[i * 2 + 1] = (uint8_t)(mm & 255);
@@ -952,12 +961,18 @@ void Engine::runJob(Job& j) {
         bool fresh = false;
         { struct stat sb; fresh = stat(csv.c_str(), &sb) != 0; }
         if (FILE* fp = std::fopen(csv.c_str(), "a")) {
-            if (fresh) std::fprintf(fp, "id,t_ns,fx,fy,cx,cy,r00,r01,r02,r10,r11,r12,r20,r21,r22,t0,t1,t2,depth_px,depth_ms\n");
+            if (fresh)
+                std::fprintf(fp, "id,t_ns,fx,fy,cx,cy,r00,r01,r02,r10,r11,r12,r20,r21,r22,t0,t1,t2,depth_px,depth_ms,"
+                                 "ti_s,ti_r00,ti_r01,ti_r02,ti_r10,ti_r11,ti_r12,ti_r20,ti_r21,ti_r22,ti_t0,ti_t1,ti_t2,drift_s,aligned\n");
             const Pose& P = j.ref.P;
             const Cam& K = j.ref.K;
             std::fprintf(fp, "%d,%lld,%.4f,%.4f,%.4f,%.4f", j.kf, (long long)j.t, K.fx, K.fy, K.cx, K.cy);
             for (int q = 0; q < 9; q++) std::fprintf(fp, ",%.8f", P.R.m[q]);
-            std::fprintf(fp, ",%.6f,%.6f,%.6f,%d,%.0f\n", P.t.x, P.t.y, P.t.z, ds.valid, t1 - t0);
+            std::fprintf(fp, ",%.6f,%.6f,%.6f,%d,%.0f", P.t.x, P.t.y, P.t.z, ds.valid, t1 - t0);
+            // поправка, с которой карта вплавлена (слежение → модель), масштаб сглаженной поправки дрейфа, приложилась ли
+            std::fprintf(fp, ",%.6f", TiUsed.s);
+            for (int q = 0; q < 9; q++) std::fprintf(fp, ",%.8f", TiUsed.R.m[q]);
+            std::fprintf(fp, ",%.6f,%.6f,%.6f,%.6f,%d\n", TiUsed.t.x, TiUsed.t.y, TiUsed.t.z, corr_.s, fusedNow ? alignState : -2);
             std::fclose(fp);
         }
     }
@@ -1208,9 +1223,10 @@ std::string Engine::finish() {
                           volC_.y, volC_.z, volSide_);
         }
         if (m.nf() > 0 && writePlyMesh(m, cfg_.workDir + "/live_model.ply", cm)) saved += " live_model.ply";
+        // точки слежения — для разбора: они в системе слежения, с последней поправкой (раньше снятые с ней не совпадают)
         std::vector<float> pts;
         mapPointsCopy(pts);
-        if (!pts.empty() && writePlyPoints(pts, cfg_.workDir + "/live_points.ply")) saved += " live_points.ply";
+        if (!pts.empty() && writePlyPoints(pts, cfg_.workDir + "/track_points.ply")) saved += " track_points.ply";
         if (FILE* fp = std::fopen((cfg_.workDir + "/trajectory.csv").c_str(), "w")) {
             std::fprintf(fp, "t_ns,cx,cy,cz,r00,r01,r02,r10,r11,r12,r20,r21,r22\n");
             for (const auto& e : traj_) {
