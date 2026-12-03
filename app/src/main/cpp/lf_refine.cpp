@@ -239,8 +239,6 @@ std::string refineScan(const RefineIn& in, bool* okOut) {
         rep += buf;
     }
     // ---- глубина заново и модель заново
-    Volume vol;
-    vol.init(volC, volSide, std::max(16, (int)std::lround(volSide / vox)));
     std::map<int, std::shared_ptr<const ImgF>> gray;
     std::map<int, std::vector<uint8_t>> rgbs;
     int imgW = 0, imgH = 0;
@@ -259,30 +257,19 @@ std::string refineScan(const RefineIn& in, bool* okOut) {
     };
     DenseParams prm;
     prm.threads = in.threads;
-    int fused = 0, tried = 0;
-    double msDepth = 0, msFuse = 0, wSum = 0, validSum = 0;
-    long long wN = 0;
-    for (size_t q = 0; q < reg.size(); q++) {
+    // глубина кадра reg[q] с положениями по кадрам: опоры и диапазон — как в движке
+    auto depthFor = [&](size_t q, ImgF& depth, ImgF& conf, DenseStats& ds, double& med) -> bool {
         RKF& k = kfs[reg[q]];
-        if (in.cancel && in.cancel->load()) {
-            std::snprintf(buf, sizeof buf, "; прервано на %d из %d кадров — модель не уточнена", (int)q, (int)reg.size());
-            return rep + buf;
-        }
-        if (in.progress) in.progress((int)q, (int)reg.size());
-        // кадры, которые как опоры больше не понадобятся, — из памяти
-        for (auto it = gray.begin(); it != gray.end();) {
-            if (kfs[it->first].id < k.id - 45) { rgbs.erase(it->first); it = gray.erase(it); } else ++it;
-        }
-        if (!load(reg[q])) continue;
+        if (!load(reg[q])) return false;
         k.K.w = imgW;
         k.K.h = imgH;
-        const double med = k.med > 0 ? k.med / k.k : std::max(0.03, k.P.toCam(volC).z);
+        med = k.med > 0 ? k.med / k.k : std::max(0.03, k.P.toCam(volC).z);
         float dmin = (float)(k.dmin / k.k), dmax = (float)(k.dmax / k.k);
-        if (k.dmax <= 0) {   // диапазона нет в журнале — по кубу, как в движке
+        if (k.dmax <= 0) {   // диапазона нет в журнале — по кубу живой съёмки, как в движке
             dmin = 1e9f;
             dmax = 0;
             for (int c = 0; c < 8; c++) {
-                V3 X = vol.org + V3((c & 1) ? 1 : 0, (c & 2) ? 1 : 0, (c & 4) ? 1 : 0) * (vol.vox * vol.N);
+                V3 X = volC + V3((c & 1) ? 0.5 : -0.5, (c & 2) ? 0.5 : -0.5, (c & 4) ? 0.5 : -0.5) * volSide;
                 float z = (float)k.P.toCam(X).z;
                 dmin = std::min(dmin, z);
                 dmax = std::max(dmax, z);
@@ -290,7 +277,7 @@ std::string refineScan(const RefineIn& in, bool* okOut) {
             dmin = std::max({dmin, (float)(0.3 * med), 0.03f});
             dmax = std::min(dmax, (float)(4 * med));
         }
-        if (dmax <= dmin * 1.1f) continue;
+        if (dmax <= dmin * 1.1f) return false;
         // опоры — как в движке: прошлые кадры с базой около 10% глубины, взгляд почти тот же
         const V3 Ck = k.P.center();
         const V3 zk = k.P.R.t() * V3(0, 0, 1);
@@ -321,20 +308,119 @@ std::string refineScan(const RefineIn& in, bool* okOut) {
                 d.P = kfs[p].P;
                 sv.push_back(d);
             }
-        if (sv.empty()) continue;
+        if (sv.empty()) return false;
         std::vector<const DepthView*> src;
         for (auto& d : sv) src.push_back(&d);
         DepthView ref;
         ref.gray = gray[reg[q]];
         ref.K = k.K;
         ref.P = k.P;
+        return computeDepth(ref, src, dmin, dmax, prm, depth, conf, ds) && ds.valid > 200;
+    };
+    // ---- куб модели. Живой куб ставится в начале съёмки по первому взгляду; на стуле 03.12 он стоял мимо
+    // (в нём 4% точек стула). Если в живом кубе меньше трети ближних точек — куб переносится туда, куда смотрели
+    // камеры (точка, ближайшая ко всем осям взгляда), и растёт до 2,5 расстояний до камер (не больше двух живых).
+    V3 cubeC = volC;
+    double cubeSide = volSide;
+    {
+        double A[9] = {0}, b[3] = {0};
+        std::vector<double> dist;
+        for (int i : reg) {
+            const V3 C = kfs[i].P.center(), d = kfs[i].P.R.t() * V3(0, 0, 1);
+            const double dv[3] = {d.x, d.y, d.z}, cv[3] = {C.x, C.y, C.z};
+            for (int r = 0; r < 3; r++)
+                for (int c = 0; c < 3; c++) {
+                    const double M = (r == c ? 1.0 : 0.0) - dv[r] * dv[c];
+                    A[r * 3 + c] += M;
+                    b[r] += M * cv[c];
+                }
+        }
+        double w[3], V[9];
+        jacobiEigen(3, A, w, V);   // по возрастанию
+        if (w[0] > 0.05 * w[2]) {
+            double L[3] = {0, 0, 0};
+            for (int e = 0; e < 3; e++) {
+                const double proj = (V[0 * 3 + e] * b[0] + V[1 * 3 + e] * b[1] + V[2 * 3 + e] * b[2]) / w[e];
+                for (int r = 0; r < 3; r++) L[r] += V[r * 3 + e] * proj;
+            }
+            const V3 Lp(L[0], L[1], L[2]);
+            for (int i : reg) dist.push_back(norm(kfs[i].P.center() - Lp));
+            std::nth_element(dist.begin(), dist.begin() + dist.size() / 2, dist.end());
+            const double dm = dist[dist.size() / 2];
+            // ближние точки глубины (до 2,5 расстояний до камер от точки взгляда) — по каждому 6-му кадру
+            long nearN = 0, inLive = 0;
+            for (size_t q = 0; q < reg.size(); q += 6) {
+                if (in.cancel && in.cancel->load()) break;
+                ImgF depth, conf;
+                DenseStats ds;
+                double med;
+                if (!depthFor(q, depth, conf, ds, med)) continue;
+                const RKF& k = kfs[reg[q]];
+                for (int y = 0; y < depth.h; y += 3)
+                    for (int x = 0; x < depth.w; x += 3) {
+                        const float z = depth.at(x, y);
+                        if (z <= 0) continue;
+                        const V3 X = k.P.R.t() * (k.K.ray(x, y) * z - k.P.t);
+                        if (norm(X - Lp) > 2.5 * dm) continue;
+                        nearN++;
+                        const V3 r = X - volC;
+                        if (std::fabs(r.x) <= volSide / 2 && std::fabs(r.y) <= volSide / 2 && std::fabs(r.z) <= volSide / 2) inLive++;
+                    }
+            }
+            gray.clear();
+            rgbs.clear();
+            const double frac = nearN ? (double)inLive / nearN : 1.0;
+            if (nearN > 1000 && frac < 0.33) {
+                cubeC = Lp;
+                cubeSide = std::min(2 * volSide, std::max(volSide, 2.5 * dm));
+                std::snprintf(buf, sizeof buf, "; куб перенесён туда, куда смотрели камеры (в живом было %.0f%% ближних точек): центр (%.3f %.3f %.3f), сторона %.3f",
+                              100 * frac, cubeC.x, cubeC.y, cubeC.z, cubeSide);
+            } else {
+                std::snprintf(buf, sizeof buf, "; куб — живой (в нём %.0f%% ближних точек)", 100 * frac);
+            }
+            rep += buf;
+        }
+    }
+    Volume vol;
+    {
+        const int n = std::min(160, std::max(16, (int)std::lround(cubeSide / vox)));   // ячейка — как вживую, но не больше 160³
+        vol.init(cubeC, cubeSide, n);
+    }
+    int fused = 0, tried = 0;
+    double msDepth = 0, msFuse = 0, wSum = 0, validSum = 0;
+    long long wN = 0;
+    for (size_t q = 0; q < reg.size(); q++) {
+        RKF& k = kfs[reg[q]];
+        if (in.cancel && in.cancel->load()) {
+            std::snprintf(buf, sizeof buf, "; прервано на %d из %d кадров — модель не уточнена", (int)q, (int)reg.size());
+            return rep + buf;
+        }
+        if (in.progress) in.progress((int)q, (int)reg.size());
+        // кадры, которые как опоры больше не понадобятся, — из памяти
+        for (auto it = gray.begin(); it != gray.end();) {
+            if (kfs[it->first].id < k.id - 45) { rgbs.erase(it->first); it = gray.erase(it); } else ++it;
+        }
         ImgF depth, conf;
         DenseStats ds;
+        double med = 0;
         tried++;
         double ta = nowMs();
-        const bool ok = computeDepth(ref, src, dmin, dmax, prm, depth, conf, ds);
+        const bool ok = depthFor(q, depth, conf, ds, med);
         msDepth += nowMs() - ta;
-        if (!ok || ds.valid <= 200) continue;
+        if (!ok) continue;
+        if (const char* dd = std::getenv("LF_REFINE_DUMP")) {   // разбор вне телефона: карты глубины и положения, как сшивались
+            char fn[600];
+            std::snprintf(fn, sizeof fn, "%s/d_%04d.pgm", dd, k.id);
+            if (FILE* fp = std::fopen(fn, "wb")) {
+                std::fprintf(fp, "P5\n%d %d\n65535\n", depth.w, depth.h);
+                for (int i = 0; i < depth.w * depth.h; i++) {
+                    int mm = std::max(0, std::min(65535, (int)std::lround(depth.d[i] * 10000)));   // 0.1 мм
+                    std::fputc(mm >> 8, fp);
+                    std::fputc(mm & 255, fp);
+                }
+                std::fclose(fp);
+            }
+        }
         ta = nowMs();
         // вес взгляда — как в движке: уверенность совпадения × прямота взгляда × близость × резкость
         const float wBlur = 1.f / (1.f + (float)(k.blur * k.blur) / 2.25f);
@@ -376,7 +462,7 @@ std::string refineScan(const RefineIn& in, bool* okOut) {
     if (norm(up) < 0.5) up = V3(0, -1, 0);
     up = normalized(up);
     std::snprintf(buf, sizeof buf, "scan3d up %.4f %.4f %.4f\ncomment scan3d box %.4f %.4f %.4f %.4f\ncomment scan3d refined",
-                  up.x, up.y, up.z, volC.x, volC.y, volC.z, volSide);
+                  up.x, up.y, up.z, cubeC.x, cubeC.y, cubeC.z, cubeSide);
     if (!writePlyMesh(m, in.outPly, buf)) return rep + " — модель не записалась";
     // положения, с которыми сшита модель, — для разбора
     std::string pp = in.outPly;

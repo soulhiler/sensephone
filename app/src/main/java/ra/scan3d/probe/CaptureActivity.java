@@ -99,6 +99,52 @@ public class CaptureActivity extends Activity implements SensorEventListener {
     private long lastBusyTap;                  // «Старт» во время работы после съёмки: второе нажатие за 5 с — прервать
     private volatile String busyHint = "";     // подсказка на 5 с после такого нажатия
 
+    private static boolean watching;
+    private static int started;   // сколько экранов приложения сейчас видно
+
+    /** Приложение ушло с экрана / вернулось — в журнал идущего уточнения (видно, не из-за этого ли оно шло долго). */
+    private static void watchForeground(android.app.Application app) {
+        if (watching) return;
+        watching = true;
+        app.registerActivityLifecycleCallbacks(new android.app.Application.ActivityLifecycleCallbacks() {
+            @Override
+            public void onActivityStarted(android.app.Activity a) {
+                if (started++ == 0) {
+                    Refine r = activeRefine;
+                    if (r != null) r.event("приложение снова на экране");
+                }
+            }
+
+            @Override
+            public void onActivityStopped(android.app.Activity a) {
+                if (--started == 0) {
+                    Refine r = activeRefine;
+                    if (r != null) r.event("приложение ушло с экрана");
+                }
+            }
+
+            @Override
+            public void onActivityCreated(android.app.Activity a, Bundle b) {
+            }
+
+            @Override
+            public void onActivityResumed(android.app.Activity a) {
+            }
+
+            @Override
+            public void onActivityPaused(android.app.Activity a) {
+            }
+
+            @Override
+            public void onActivitySaveInstanceState(android.app.Activity a, Bundle b) {
+            }
+
+            @Override
+            public void onActivityDestroyed(android.app.Activity a) {
+            }
+        });
+    }
+
     /** Сколько идёт работа после съёмки, « · м:сс» (пусто, если не идёт). */
     static String busyElapsed() {
         long t = workSince;
@@ -194,6 +240,15 @@ public class CaptureActivity extends Activity implements SensorEventListener {
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        watchForeground(getApplication());
+        // значок «обрабатываю съёмку» в шторке (Android 13+): спросить один раз
+        if (android.os.Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED   // не вместе с вопросом о камере
+                && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                && !getSharedPreferences("settings", MODE_PRIVATE).getBoolean("asked_notif", false)) {
+            getSharedPreferences("settings", MODE_PRIVATE).edit().putBoolean("asked_notif", true).apply();
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 77);
+        }
         cm = getSystemService(CameraManager.class);
         sm = getSystemService(SensorManager.class);
 
@@ -1428,6 +1483,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
      */
     private void afterScanJob(LiveFusion f, String path, String name, long delayMs) {
         workSince = android.os.SystemClock.elapsedRealtime();
+        WorkService.start(getApplicationContext());   // на переднем плане и без сна, пока это идёт
         try {
             LiveResult lr = null;
             if (f != null) {
@@ -1479,6 +1535,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             busyName = "";
             workSince = 0;
             afterScan = false;
+            WorkService.stop(getApplicationContext());
         }
     }
 

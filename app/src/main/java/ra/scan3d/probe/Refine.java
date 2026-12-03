@@ -51,7 +51,7 @@ final class Refine {
     private final Context ctx;
     private final File dir, kf, work, img, mvg;
     private final Note note;
-    private final StringBuilder log = new StringBuilder();
+    private final StringBuffer log = new StringBuffer();   // пишут два потока: расчёт и события экрана
     private final int threads = Math.max(2, Runtime.getRuntime().availableProcessors());
     private final long t0 = SystemClock.elapsedRealtime();
     private final long deadline = t0 + SFM_BUDGET_MS;
@@ -82,14 +82,31 @@ final class Refine {
         return String.format(Locale.US, "%d:%02d", s / 60, s % 60);
     }
 
+    /** Событие по ходу уточнения (например, приложение ушло с экрана) — в журнал со временем. */
+    synchronized void event(String s) {
+        log.append("-- ").append(elapsed()).append(' ').append(s).append('\n');
+        persist();
+    }
+
+    /** Процессорное время завершившихся дочерних программ, с (из /proc/self/stat: cutime + cstime). */
+    private static double childCpu() {
+        try (BufferedReader r = new BufferedReader(new FileReader("/proc/self/stat"))) {
+            String s = r.readLine();
+            String[] f = s.substring(s.lastIndexOf(')') + 2).split(" ");
+            return (Long.parseLong(f[13]) + Long.parseLong(f[14])) / 100.0;
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
     /** Шаг уточнения: на экран и в журнал на диске (журнал пишется сразу — видно, где прервалось). */
-    private void step(String s) {
+    private synchronized void step(String s) {
         note.say(s);
         log.append("== ").append(elapsed()).append(' ').append(s).append('\n');
         persist();
     }
 
-    private void persist() {
+    private synchronized void persist() {
         try (Writer w = new OutputStreamWriter(new FileOutputStream(new File(work, "refine_log.txt")), StandardCharsets.UTF_8)) {
             w.write(log.toString());
         } catch (Throwable ignored) {
@@ -198,12 +215,19 @@ final class Refine {
         }, "refine-watchdog");
         watchdog.start();
         String r;
+        long cpu0 = android.os.Process.getElapsedCpuTime(), t1 = SystemClock.elapsedRealtime();
         try {
+            // 4 потока — как у живой глубины (на телефоне 4 быстрых ядра из 8)
             r = LiveFusion.refine(kf.getPath(), new File(dir, "live_log.txt").getPath(), pc.getPath(),
-                    new File(dir, "refined_model.ply").getPath(), threads, up,
+                    new File(dir, "refined_model.ply").getPath(), Math.min(4, threads), up,
                     (d, tot) -> note.say(String.format(Locale.US, "глубина заново (4 из 4): %d из %d кадров", d, tot)));
         } finally {
             done.set(true);
+        }
+        double wall = (SystemClock.elapsedRealtime() - t1) / 1000.0, cpu = (android.os.Process.getElapsedCpuTime() - cpu0) / 1000.0;
+        synchronized (this) {
+            log.append(String.format(Locale.US, "[глубина и сшивание: %.1f с, процессор %.1f с — в среднем ядер %.1f]\n", wall, cpu,
+                    wall > 0 ? cpu / wall : 0));
         }
         return head + "; " + r;
     }
@@ -295,7 +319,9 @@ final class Refine {
                 .redirectOutput(ProcessBuilder.Redirect.to(out));
         pb.environment().put("TMPDIR", ctx.getCacheDir().getPath());
         pb.environment().put("LD_LIBRARY_PATH", ctx.getApplicationInfo().nativeLibraryDir);
+        pb.environment().put("OMP_NUM_THREADS", String.valueOf(threads));   // все ядра (по умолчанию бывает одно)
         long t = SystemClock.elapsedRealtime();
+        double cpu0 = childCpu();
         Process p = pb.start();
         current = p;
         boolean killed = false;
@@ -312,9 +338,12 @@ final class Refine {
             current = null;
         }
         int code = killed ? -1 : p.exitValue();
-        log.append(String.format(Locale.US, "[%s: %s, %.1f с]\n", tool,
-                killed ? (cancelled ? "прервано" : "остановлено — вышло время") : "код " + code,
-                (SystemClock.elapsedRealtime() - t) / 1000.0));
+        double wall = (SystemClock.elapsedRealtime() - t) / 1000.0, cpu = childCpu() - cpu0;
+        synchronized (this) {
+            log.append(String.format(Locale.US, "[%s: %s, %.1f с, процессор %.1f с — в среднем ядер %.1f]\n", tool,
+                    killed ? (cancelled ? "прервано" : "остановлено — вышло время") : "код " + code, wall, cpu,
+                    wall > 0 ? cpu / wall : 0));
+        }
         for (String s : tail(out, 12)) log.append("  ").append(s).append('\n');
         persist();
         return !killed && code == 0;

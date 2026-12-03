@@ -6,6 +6,11 @@
     <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
     <!-- дрожь телефона, когда слежение потеряно -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- работа после съёмки (уточнение модели) — на переднем плане и без сна (с 0.25) -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
@@ -51,6 +56,15 @@
             android:exported="false"
             android:label="Scan3D облако"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
+        <!-- работа после съёмки: держит приложение на переднем плане, пока уточняется модель (с 0.25) -->
+        <service
+            android:name=".WorkService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Расчёт 3D-модели по кадрам после съёмки, запущенный пользователем" />
+        </service>
         <!-- настройки и «О программе» (с 0.22): кнопка «Настройки» на экране съёмки -->
         <activity
             android:name=".SettingsActivity"
