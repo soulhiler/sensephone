@@ -14,6 +14,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
+import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -99,6 +100,12 @@ public class ScansActivity extends Activity {
                 + "(…_razbor.zip), снимки (…_photos.zip), если делали.");
         hint.setPadding(0, dp(4), 0, dp(8));
         root.addView(hint);
+        // что сейчас делается после съёмки: файлы этого скана ещё допишутся
+        busy = new TextView(this);
+        busy.setTypeface(Typeface.DEFAULT_BOLD);
+        busy.setPadding(0, 0, 0, dp(8));
+        busy.setVisibility(View.GONE);
+        root.addView(busy);
         ScrollView sc = new ScrollView(this);
         list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
@@ -111,7 +118,35 @@ public class ScansActivity extends Activity {
     protected void onResume() {
         super.onResume();
         reload();
+        ui.post(busyTick);
     }
+
+    @Override
+    protected void onPause() {
+        ui.removeCallbacks(busyTick);
+        super.onPause();
+    }
+
+    private TextView busy;
+    private boolean wasBusy;
+    /** Раз в секунду: идёт ли работа после съёмки; когда закончилась — список заново (появились файлы). */
+    private final Runnable busyTick = new Runnable() {
+        @Override
+        public void run() {
+            boolean b = CaptureActivity.afterScan;
+            if (b) {
+                String n = CaptureActivity.busyName, note = CaptureActivity.workNote;
+                busy.setText("Скан " + title(n) + " ещё обрабатывается" + (note.isEmpty() ? "" : ": " + note)
+                        + ". Его файлы допишутся — список обновится сам.");
+                busy.setVisibility(View.VISIBLE);
+            } else {
+                busy.setVisibility(View.GONE);
+                if (wasBusy) reload();
+            }
+            wasBusy = b;
+            ui.postDelayed(this, 1000);
+        }
+    };
 
     @Override
     protected void onDestroy() {

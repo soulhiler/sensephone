@@ -10,8 +10,8 @@ android {
         applicationId = "ra.scan3d.probe"
         minSdk = 29
         targetSdk = 35
-        versionCode = 22
-        versionName = "0.22"
+        versionCode = 23
+        versionName = "0.23"
         // для «О программе»: код сборки (коммит) и время сборки
         val sha = (System.getenv("GITHUB_SHA") ?: "").take(7).ifEmpty { "local" }
         buildConfigField("String", "BUILD_SHA", "\"$sha\"")

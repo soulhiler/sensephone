@@ -54,6 +54,20 @@ final class Refine {
         mvg = new File(work, "m");
     }
 
+    /** Шаг уточнения: на экран и в журнал на диске (журнал пишется сразу — видно, где прервалось). */
+    private void step(String s) {
+        note.say(s);
+        log.append("== ").append(s).append('\n');
+        persist();
+    }
+
+    private void persist() {
+        try (Writer w = new OutputStreamWriter(new FileOutputStream(new File(work, "refine_log.txt")), StandardCharsets.UTF_8)) {
+            w.write(log.toString());
+        } catch (Throwable ignored) {
+        }
+    }
+
     /** Уточнить; up — «верх» в системе слежения (или null). Возвращает отчёт; модель — refined_model.ply, если вышла. */
     String run(double[] up) {
         long t0 = SystemClock.elapsedRealtime();
@@ -65,10 +79,7 @@ final class Refine {
         }
         r += String.format(Locale.US, " (всего %.0f с)", (SystemClock.elapsedRealtime() - t0) / 1000.0);
         log.append(r).append('\n');
-        try (Writer w = new OutputStreamWriter(new FileOutputStream(new File(work, "refine_log.txt")), StandardCharsets.UTF_8)) {
-            w.write(log.toString());
-        } catch (Throwable ignored) {
-        }
+        persist();
         // большое (признаки, пары, копии кадров, промежуточные облака) — не нужно
         deleteRec(img);
         deleteRec(mvg);
@@ -99,7 +110,7 @@ final class Refine {
         if (k == null) return "уточнение: нет калибровки в keyframes.csv";
         final int n = ppm.length;
         String sfmData = new File(mvg, "sfm_data.json").getPath();
-        note.say("положения по кадрам: признаки (1 из 4)");
+        step("положения по кадрам: признаки (1 из 4)");
         if (!run("SfMInit_ImageListing", "-i", img.getPath(), "-o", mvg.getPath(), "-k",
                 String.format(Locale.US, "%.4f;0;%.4f;0;%.4f;%.4f;0;0;1", k[0], k[2], k[1], k[3]), "-c", "1", "-g", "1"))
             return "уточнение: не составился список кадров";
@@ -109,13 +120,13 @@ final class Refine {
         // пары: каждый кадр с 8 следующими (соседи по времени) + редкая сетка «все со всеми» — для замыкания круга
         File pairs = new File(work, "pairs.txt");
         int np = writePairs(pairs, n, 8, Math.max(4, n / 60));
-        note.say("положения по кадрам: сопоставление (2 из 4)");
+        step("положения по кадрам: сопоставление (2 из 4)");
         if (!run("ComputeMatches", "-i", sfmData, "-p", pairs.getPath(), "-o", new File(mvg, "matches.putative.bin").getPath(), "-n", "AUTO"))
             return "уточнение: не сопоставились кадры";
         if (!run("GeometricFilter", "-i", sfmData, "-m", new File(mvg, "matches.putative.bin").getPath(), "-g", "e", "-o",
                 new File(mvg, "matches.e.bin").getPath()))
             return "уточнение: не прошла проверка сопоставлений";
-        note.say("положения по кадрам: расчёт (3 из 4)");
+        step("положения по кадрам: расчёт (3 из 4)");
         // общий расчёт быстрее; если он поставил не все кадры — пошаговый (медленнее, но надёжнее)
         Map<Integer, double[]> poses = solve("GLOBAL", "r");
         if (poses.size() < 0.95 * n) {
@@ -134,7 +145,7 @@ final class Refine {
         }
         String head = String.format(Locale.US, "положения по кадрам: %d из %d (пар %d)", poses.size(), n, np);
         log.append(head).append('\n');
-        note.say("глубина заново (4 из 4)");
+        step("глубина заново (4 из 4)");
         long t = SystemClock.elapsedRealtime();
         String r = LiveFusion.refine(kf.getPath(), new File(dir, "live_log.txt").getPath(), pc.getPath(),
                 new File(dir, "refined_model.ply").getPath(), threads, up,
@@ -242,6 +253,7 @@ final class Refine {
         int code = p.waitFor();
         log.append(String.format(Locale.US, "[%s: код %d, %.1f с]\n", tool, code, (SystemClock.elapsedRealtime() - t) / 1000.0));
         for (String s : tail) log.append("  ").append(s).append('\n');
+        persist();
         return code == 0;
     }
 

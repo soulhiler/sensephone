@@ -60,6 +60,12 @@ final class Zips {
 
     /** Записать архив в Загрузки (relPath — «Download/Scan3D/<скан>»). null — удалось; иначе — что пошло не так. */
     static String toDownloads(Context c, String relPath, String zipName, List<Item> items) {
+        String[] err = new String[1];
+        return toDownloadsUri(c, relPath, zipName, items, err) != null ? null : err[0];
+    }
+
+    /** Архив в Загрузки; Uri — чтобы потом переписать его тем же файлом (rewrite). Ошибка — в err[0]. */
+    static Uri toDownloadsUri(Context c, String relPath, String zipName, List<Item> items, String[] err) {
         Uri u = null;
         try {
             ContentValues v = new ContentValues();
@@ -70,45 +76,9 @@ final class Zips {
             if (u == null) throw new java.io.IOException("Загрузки не приняли файл");
             try (OutputStream os = c.getContentResolver().openOutputStream(u)) {
                 if (os == null) throw new java.io.IOException("нет потока записи");
-                ZipOutputStream z = new ZipOutputStream(new BufferedOutputStream(os, 1 << 16));
-                byte[] buf = new byte[1 << 16];
-                for (Item it : items) {
-                    if (it.innerZip != null) {
-                        if (!it.innerZip.exists()) continue;
-                        try (ZipInputStream zi = new ZipInputStream(new BufferedInputStream(new FileInputStream(it.innerZip), 1 << 16))) {
-                            ZipEntry e;
-                            while ((e = zi.getNextEntry()) != null) {
-                                if (e.isDirectory()) continue;
-                                String n = new File(e.getName()).getName();
-                                byte[] d = readAll(zi);
-                                put(z, it.name + "/" + n, d, it.jpeg && n.endsWith(".ppm"));
-                            }
-                        }
-                        continue;
-                    }
-                    if (it.data != null) {
-                        put(z, it.name, it.data, false);
-                        continue;
-                    }
-                    if (it.file == null || !it.file.exists()) continue;
-                    if (it.jpeg) {
-                        try (InputStream in = new FileInputStream(it.file)) {
-                            put(z, it.name, readAll(in), true);
-                        }
-                        continue;
-                    }
-                    z.setLevel(isPacked(it.name) ? Deflater.NO_COMPRESSION : Deflater.BEST_SPEED);
-                    z.putNextEntry(new ZipEntry(it.name));
-                    try (InputStream in = new FileInputStream(it.file)) {
-                        int r;
-                        while ((r = in.read(buf)) > 0) z.write(buf, 0, r);
-                    }
-                    z.closeEntry();
-                }
-                z.finish();
-                z.flush();
+                writeZip(os, items);
             }
-            return null;
+            return u;
         } catch (Throwable t) {
             if (u != null) {
                 try {
@@ -116,8 +86,74 @@ final class Zips {
                 } catch (Throwable ignored) {
                 }
             }
-            return t.toString();
+            err[0] = t.toString();
+            return null;
         }
+    }
+
+    /**
+     * Переписать уже сохранённый архив новым содержимым (тот же файл в Загрузках). Сначала архив целиком
+     * собирается во временный файл — прежний трогается только когда новый готов. Ошибка — строкой, иначе null.
+     */
+    static String rewrite(Context c, Uri u, List<Item> items) {
+        File tmp = new File(c.getCacheDir(), "rewrite_" + System.nanoTime() + ".zip");
+        try {
+            try (OutputStream os = new java.io.FileOutputStream(tmp)) {
+                writeZip(os, items);
+            }
+            try (OutputStream os = c.getContentResolver().openOutputStream(u, "wt"); InputStream in = new FileInputStream(tmp)) {
+                if (os == null) throw new java.io.IOException("нет потока записи");
+                byte[] buf = new byte[1 << 16];
+                int r;
+                while ((r = in.read(buf)) > 0) os.write(buf, 0, r);
+            }
+            return null;
+        } catch (Throwable t) {
+            return t.toString();
+        } finally {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+        }
+    }
+
+    private static void writeZip(OutputStream os, List<Item> items) throws java.io.IOException {
+        ZipOutputStream z = new ZipOutputStream(new BufferedOutputStream(os, 1 << 16));
+        byte[] buf = new byte[1 << 16];
+        for (Item it : items) {
+            if (it.innerZip != null) {
+                if (!it.innerZip.exists()) continue;
+                try (ZipInputStream zi = new ZipInputStream(new BufferedInputStream(new FileInputStream(it.innerZip), 1 << 16))) {
+                    ZipEntry e;
+                    while ((e = zi.getNextEntry()) != null) {
+                        if (e.isDirectory()) continue;
+                        String n = new File(e.getName()).getName();
+                        byte[] d = readAll(zi);
+                        put(z, it.name + "/" + n, d, it.jpeg && n.endsWith(".ppm"));
+                    }
+                }
+                continue;
+            }
+            if (it.data != null) {
+                put(z, it.name, it.data, false);
+                continue;
+            }
+            if (it.file == null || !it.file.exists()) continue;
+            if (it.jpeg) {
+                try (InputStream in = new FileInputStream(it.file)) {
+                    put(z, it.name, readAll(in), true);
+                }
+                continue;
+            }
+            z.setLevel(isPacked(it.name) ? Deflater.NO_COMPRESSION : Deflater.BEST_SPEED);
+            z.putNextEntry(new ZipEntry(it.name));
+            try (InputStream in = new FileInputStream(it.file)) {
+                int r;
+                while ((r = in.read(buf)) > 0) z.write(buf, 0, r);
+            }
+            z.closeEntry();
+        }
+        z.finish();
+        z.flush();
     }
 
     private static boolean isPacked(String n) {

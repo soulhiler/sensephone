@@ -32,6 +32,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
+import android.database.Cursor;
 import android.provider.MediaStore;
 import android.util.Range;
 import android.util.Size;
@@ -85,7 +86,14 @@ public class CaptureActivity extends Activity implements SensorEventListener {
     // поправкой, а поправка по снимкам считает только положение камеры, не ошибку самой карты. На проверочной сцене
     // вместе они дают хуже, чем приложение одно (форма 0.37 против 0.30 мм). Код оставлен для следующих опытов.
     private static final boolean ANCHORS = false;
-    private volatile boolean refining;   // идёт уточнение прошлой съёмки — новую не начинать (мешали бы друг другу)
+    /**
+     * Идёт работа после прошлой съёмки (модель, архивы, уточнение) — новую не начинать: мешали бы друг другу.
+     * Общие для приложения: экран могут пересоздать, пока поток записи доделывает прошлую съёмку.
+     */
+    static volatile boolean afterScan;
+    static volatile String busyName = "";      // её рабочую папку уборка остатков не трогает
+    static volatile String refiningName = "";  // скан, модель которого сейчас уточняется (для экрана «Сканы»)
+    static volatile String workNote = "";      // что сейчас делается после съёмки (строка состояния, «Сканы»)
     private static final long STILL_WINDOW_NS = 120_000_000L; // сколько телефон должен быть спокоен перед снимком
     private static final String CAM = "0";
     private static final int REQ_CAMERA = 1;
@@ -320,6 +328,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             camH.post(this::startAutoPreview);
         });
         writer.execute(this::moveOldDebug);
+        writer.execute(() -> salvageLeftovers(""));   // остатки сеанса, который телефон прервал
 
         // один поток камеры и один поток датчиков на всё время жизни экрана: закрытие и открытие камеры
         // идут строго по очереди, даже если быстро уйти с экрана и вернуться
@@ -382,15 +391,9 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             final String path = scanPath, name = scanName;
             final LiveFusion f = lf;
             lf = null;
-            if (f != null && AppPrefs.refine(this)) refining = true;
-            writer.execute(() -> {
-                try {
-                    if (f != null) finishLive(f, path, name);
-                } finally {
-                    refining = false;
-                }
-                writeMeta(path, name, 0);
-            });
+            afterScan = true;
+            busyName = name;
+            writer.execute(() -> afterScanJob(f, path, name, 0));
         }
         sm.unregisterListener(this);
         camH.post(this::closeCamera);
@@ -646,8 +649,8 @@ public class CaptureActivity extends Activity implements SensorEventListener {
     }
 
     private void startScan() {
-        if (refining) {
-            camError = "подождите: уточняю модель прошлой съёмки (минута-две)";
+        if (afterScan) {
+            camError = "подождите: " + (workNote.isEmpty() ? "сохраняю прошлую съёмку" : workNote);
             return;
         }
         TotalCaptureResult r = lastPrev;
@@ -678,12 +681,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             File root = new File(getFilesDir(), "live");
             // рабочие папки прошлых съёмок: после того как поток записи упакует их архивы (он идёт по очереди)
             final String keepName = scanName;
-            writer.execute(() -> {
-                for (String sub : new String[]{"live", "photos"}) {
-                    File[] l = new File(getFilesDir(), sub).listFiles();
-                    if (l != null) for (File d : l) if (!d.getName().equals(keepName)) deleteRec(d);
-                }
-            });
+            writer.execute(() -> salvageLeftovers(keepName));
             File dir = new File(root, scanName);
             dir.mkdirs();
             double focusM = lockedFocus > 0.05f ? 1.0 / lockedFocus : 0;
@@ -773,15 +771,9 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         final LiveFusion f = lf;
         lf = null; // кадры больше не идут в модель
         if (f != null) liveNote = "достраиваю модель и сохраняю…";
-        if (f != null && AppPrefs.refine(this)) refining = true;   // до уточнения новую съёмку не начинать
-        writer.execute(() -> {
-            try {
-                if (f != null) finishLive(f, path, name);
-            } finally {
-                refining = false;
-            }
-            writeMeta(path, name, f != null ? 0 : 1500);
-        });
+        afterScan = true;   // до конца записи и уточнения новую съёмку не начинать
+        busyName = name;
+        writer.execute(() -> afterScanJob(f, path, name, f != null ? 0 : 1500));
         startAutoPreview();
     }
 
@@ -958,7 +950,13 @@ public class CaptureActivity extends Activity implements SensorEventListener {
     }
 
     /** Выполняется в потоке записи. */
-    private void writeMeta(String path, String name, long delayMs) {
+    /** Архив для разбора: где он в Загрузках и из чего собран (после уточнения его переписывают тем же файлом). */
+    private static final class Razbor {
+        Uri uri;
+        List<Zips.Item> items;
+    }
+
+    private Razbor writeMeta(String path, String name, long delayMs) {
         if (delayMs > 0) {
             try {
                 Thread.sleep(delayMs);
@@ -1021,8 +1019,6 @@ public class CaptureActivity extends Activity implements SensorEventListener {
         if (n > 0) rz.add(Zips.Item.text("frames.csv", frames));
         for (String fn : new String[]{"live_log.txt", "trajectory.csv", "track_points.ply", "anchors_cameras.json", "refine_poses.csv"})
             rz.add(Zips.Item.file(fn, new File(work, fn)));
-        // живая модель — для сравнения, если в папку скана легла уточнённая
-        if (new File(work, "refined_model.ply").exists()) rz.add(Zips.Item.file("live_model.ply", new File(work, "live_model.ply")));
         for (String fn : new String[]{"poses.csv", "refine_log.txt", "pairs.txt"})
             rz.add(Zips.Item.file("sfm/" + fn, new File(work, "sfm/" + fn)));
         File[] kf = new File(work, "kf").listFiles();
@@ -1030,11 +1026,14 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             Arrays.sort(kf);
             for (File f : kf) rz.add(f.getName().endsWith(".ppm") ? Zips.Item.frame("kf/" + f.getName(), f) : Zips.Item.file("kf/" + f.getName(), f));
         }
-        String e2 = Zips.toDownloads(this, path, name + "_razbor.zip", rz);
-        if (e2 != null) err = (err == null ? "" : err + "; ") + "архив для разбора не сохранён: " + e2;
-        deleteRec(work);
+        String[] e2 = new String[1];
+        Razbor res = new Razbor();
+        res.items = rz;
+        res.uri = Zips.toDownloadsUri(this, path, name + "_razbor.zip", rz, e2);
+        if (res.uri == null) err = (err == null ? "" : err + "; ") + "архив для разбора не сохранён: " + e2[0];
         if (err != null) camError = err;
         ui.post(() -> lastShotNote = n > 0 ? "Снимков " + n + ", смазанных " + bl : "");
+        return res;   // рабочую папку удалит afterScanJob — после уточнения
     }
 
     /** Имя папки скана: номер по порядку, дата, время — «013_03.12.2026_09-30». */
@@ -1257,7 +1256,8 @@ public class CaptureActivity extends Activity implements SensorEventListener {
                         1e9 / lockedExp, lockedIso, distCm(lockedFocus), dark ? "  — МАЛО СВЕТА" : ""));
             }
             if (!lastShotNote.isEmpty()) s.append('\n').append(lastShotNote).append('\n');
-            if (!liveNote.isEmpty()) s.append('\n').append(liveNote).append('\n');
+            String note = afterScan && !workNote.isEmpty() ? workNote : liveNote;
+            if (!note.isEmpty()) s.append('\n').append(note).append('\n');
             status.setText(s);
             lostAlarm();
             LiveFusion f = lf;
@@ -1352,14 +1352,21 @@ public class CaptureActivity extends Activity implements SensorEventListener {
     }
 
     /** Достроить модель, переложить её файлы в Загрузки рядом со снимками. Выполняется в потоке записи. */
-    private void finishLive(LiveFusion f, String path, String name) {
-        String sum;
-        String anchorNote = "";
+    /** Итог живой съёмки: модель, сохранённая в папку скана (живая), и что нужно для уточнения. */
+    private static final class LiveResult {
+        String sum = "", anchorNote = "";
+        Uri model;
+        double[] vol;
+        File dir;
+    }
+
+    private LiveResult finishLive(LiveFusion f, String path, String name) {
+        LiveResult res = new LiveResult();
         try {
             if (anchorsThisScan && f == anchorLf) {
                 // последний расчёт по снимкам — ещё до завершения модели, чтобы она успела поправиться
                 liveNote = "жду расчёт по снимкам (до 2 мин)…";
-                if (!live.awaitIdle(120000)) anchorNote = "\nрасчёт по снимкам не успел — модель без последних якорей";
+                if (!live.awaitIdle(120000)) res.anchorNote = "\nрасчёт по снимкам не успел — модель без последних якорей";
                 File cj = live.camerasJson();
                 byte[] data = cj != null && cj.exists() ? readAll(cj) : null;
                 if (data != null) {
@@ -1369,47 +1376,142 @@ public class CaptureActivity extends Activity implements SensorEventListener {
                     }
                 }
             }
-            sum = f.finish();
+            res.sum = f.finish();
             if (f == anchorLf) anchorLf = null;
             pullMesh(f);
         } catch (Throwable t) {
-            sum = "ошибка: " + t;
+            res.sum = "ошибка: " + t;
         }
         ui.post(() -> {
             liveMesh.setSource(null);
             liveMesh.setFollow(false); // после остановки — облёт готовой модели
         });
-        File dir = new File(f.dir);
-        File mf = new File(dir, "live_model.ply");
-        double[] vol = f.volume();   // центр, сторона куба и «верх» в системе слежения — до release
+        res.dir = new File(f.dir);
+        File mf = new File(res.dir, "live_model.ply");
+        res.vol = f.volume();   // центр, сторона куба и «верх» в системе слежения — до release
         f.release();
-        // сначала — живая модель в папку скана: если телефон прервёт уточнение, она останется
-        Uri mu = mf.exists() ? saveFileUri(path, name + "_model.ply", mf) : null;
-        boolean model = mu != null;
-        // уточнение: положения кадров по самим кадрам, глубина и модель заново; живая модель уходит в архив разбора
-        String refNote = "";
-        File rf = new File(dir, "refined_model.ply");
-        final boolean doRefine = AppPrefs.refine(this);
-        if (doRefine && model) {
-            try {
-                double[] up = vol != null && vol.length >= 7 ? new double[]{vol[4], vol[5], vol[6]} : null;
-                liveNote = "уточняю модель по кадрам (минута-две)…";
-                refNote = new Refine(this, dir, st -> liveNote = "уточняю модель: " + st).run(up);
-            } catch (Throwable t) {
-                refNote = "уточнение: ошибка " + t;
+        // живая модель — в папку скана сразу: если телефон прервёт уточнение, она останется
+        res.model = mf.exists() ? saveFileUri(path, name + "_model.ply", mf) : null;
+        return res;
+    }
+
+    /**
+     * Всё после «Стоп», по порядку: живая модель → архивы (снимки, разбор) → уточнение модели → архив разбора
+     * заново, с ходом уточнения. Архивы пишутся до уточнения: если телефон прервёт его, данные для разбора уже
+     * лежат в папке скана. Новая съёмка не начинается, пока это не закончится (afterScan).
+     */
+    private void afterScanJob(LiveFusion f, String path, String name, long delayMs) {
+        try {
+            LiveResult lr = null;
+            if (f != null) {
+                workNote = "достраиваю модель и сохраняю…";
+                lr = finishLive(f, path, name);
+            }
+            workNote = "сохраняю архив для разбора…";
+            Razbor rz = writeMeta(path, name, delayMs);
+            String refNote = "";
+            boolean refined = false;
+            final boolean doRefine = lr != null && lr.model != null && AppPrefs.refine(this);
+            if (doRefine) {
+                refiningName = name;
+                try {
+                    double[] up = lr.vol != null && lr.vol.length >= 7 ? new double[]{lr.vol[4], lr.vol[5], lr.vol[6]} : null;
+                    workNote = "уточняю модель по кадрам (минута-две)…";
+                    refNote = new Refine(this, lr.dir, st -> workNote = "уточняю модель: " + st).run(up);
+                } catch (Throwable t) {
+                    refNote = "уточнение: ошибка " + t;
+                }
+                File rf = new File(lr.dir, "refined_model.ply");
+                // уточнённая модель — на место живой (тот же файл); живая — в архив разбора
+                refined = rf.exists() && rewrite(lr.model, rf);
+                if (rz.uri != null) {
+                    if (refined) rz.items.add(Zips.Item.file("live_model.ply", new File(lr.dir, "live_model.ply")));
+                    workNote = "дописываю архив для разбора…";
+                    String e = Zips.rewrite(this, rz.uri, rz.items);
+                    if (e != null) camError = "архив для разбора не дописан: " + e;
+                }
+            }
+            if (lr != null) {
+                liveSaved = (lr.model != null ? "Скан " + name + " сохранён: Загрузки/Scan3D/" + name + "\n"
+                        + (refined ? "Модель уточнена по кадрам. " : doRefine ? "Модель — живая (уточнить не вышло). " : "")
+                        + "Посмотреть и отправить — кнопка «Сканы»."
+                        : "Модель не получилась — журнал в Загрузки/Scan3D/" + name + "/" + name + "_razbor.zip")
+                        + "\n" + lr.sum + lr.anchorNote + (refNote.isEmpty() ? "" : "\n" + refNote);
+                liveNote = "";
+            }
+            deleteRec(new File(getFilesDir(), "live/" + name));
+        } catch (Throwable t) {
+            camError = "после съёмки: " + t;
+        } finally {
+            refiningName = "";
+            workNote = "";
+            busyName = "";
+            afterScan = false;
+        }
+    }
+
+    /** Есть ли уже такой файл в папке Загрузок (чтобы не плодить копии с «(1)» в имени). */
+    private boolean inDownloads(String rel, String fileName) {
+        String r = rel.endsWith("/") ? rel : rel + "/";
+        try (Cursor c = getContentResolver().query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, new String[]{MediaStore.MediaColumns._ID},
+                MediaStore.MediaColumns.RELATIVE_PATH + "=? AND " + MediaStore.MediaColumns.DISPLAY_NAME + "=?", new String[]{r, fileName}, null)) {
+            return c != null && c.moveToFirst();
+        } catch (Throwable t) {
+            return true;   // не знаем — лучше не писать второй раз
+        }
+    }
+
+    /**
+     * Остатки прерванных сеансов (телефон закрыл приложение во время записи или уточнения): рабочая папка —
+     * в архив разбора её скана, если его там нет; живая модель — в папку скана, если модели там нет; снимки —
+     * архивом. Потом рабочие папки удаляются. Папки текущей съёмки и той, что ещё обрабатывается, не трогаются.
+     */
+    private void salvageLeftovers(String keepName) {
+        for (String sub : new String[]{"live", "photos"}) {
+            File[] l = new File(getFilesDir(), sub).listFiles();
+            if (l == null) continue;
+            for (File d : l) {
+                String nm = d.getName();
+                if (nm.equals(keepName) || nm.equals(busyName) || !d.isDirectory()) continue;
+                String path = "Download/Scan3D/" + nm;
+                try {
+                    if (sub.equals("live")) {
+                        File mf = new File(d, "live_model.ply");
+                        if (mf.exists() && !inDownloads(path, nm + "_model.ply")) saveFile(path, nm + "_model.ply", mf);
+                        if (!inDownloads(path, nm + "_razbor.zip")) {
+                            List<Zips.Item> rz = new ArrayList<>();
+                            rz.add(Zips.Item.text("scan.txt", "Scan3D съёмка " + nm + "\n"
+                                    + "Архив собран после прерванного сеанса: приложение закрылось, пока шла запись или уточнение.\n"
+                                    + "Описания съёмки, гироскопа и акселерометра нет — они были только в памяти.\n"));
+                            for (String fn : new String[]{"live_log.txt", "trajectory.csv", "track_points.ply", "anchors_cameras.json",
+                                    "refine_poses.csv", "live_model.ply"})
+                                rz.add(Zips.Item.file(fn, new File(d, fn)));
+                            for (String fn : new String[]{"poses.csv", "refine_log.txt", "pairs.txt"})
+                                rz.add(Zips.Item.file("sfm/" + fn, new File(d, "sfm/" + fn)));
+                            File[] kf = new File(d, "kf").listFiles();
+                            if (kf != null) {
+                                Arrays.sort(kf);
+                                for (File f : kf)
+                                    rz.add(f.getName().endsWith(".ppm") ? Zips.Item.frame("kf/" + f.getName(), f) : Zips.Item.file("kf/" + f.getName(), f));
+                            }
+                            Zips.toDownloads(this, path, nm + "_razbor.zip", rz);
+                        }
+                    } else {
+                        File[] ph = d.listFiles((dd, n) -> n.startsWith("img_") && n.endsWith(".jpg"));
+                        if (ph != null && ph.length > 0 && !inDownloads(path, nm + "_photos.zip")) {
+                            Arrays.sort(ph);
+                            List<Zips.Item> items = new ArrayList<>();
+                            for (File f : ph) items.add(Zips.Item.file(f.getName(), f));
+                            Zips.toDownloads(this, path, nm + "_photos.zip", items);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                deleteRec(d);
             }
         }
-        refining = false;
-        // уточнённая модель — на место живой (тот же файл); журнал, кадры и прочее для разбора упакует writeMeta
-        boolean refined = model && rf.exists() && rewrite(mu, rf);
-        final String msg = (model ? "Скан " + name + " сохранён: Загрузки/Scan3D/" + name + "\n"
-                + (refined ? "Модель уточнена по кадрам. " : doRefine ? "Модель — живая (уточнить не вышло). " : "")
-                + "Посмотреть и отправить — кнопка «Сканы»."
-                : "Модель не получилась — журнал в Загрузки/Scan3D/" + name + "/" + name + "_razbor.zip") + "\n" + sum + anchorNote
-                + (refNote.isEmpty() ? "" : "\n" + refNote);
-        liveSaved = msg;
-        liveNote = "";
     }
+
 
     /** Файл с диска — в Загрузки (по кускам, без чтения целиком в память). */
     private boolean saveFile(String relPath, String name, File src) {
