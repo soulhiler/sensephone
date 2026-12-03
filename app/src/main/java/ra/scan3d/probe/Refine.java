@@ -10,8 +10,8 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileReader;
-import java.io.InputStream;
 import java.io.OutputStreamWriter;
+import java.io.RandomAccessFile;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -21,28 +21,42 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
 
 /**
- * Уточнение модели после живой съёмки (0.21). Положения ключевых кадров считаются по самим кадрам программами
+ * Уточнение модели после живой съёмки (с 0.21). Положения ключевых кадров считаются по самим кадрам программами
  * OpenMVG (те же, что в «Расчёте» по снимкам), затем движок заново считает глубину каждого кадра с этими
  * положениями и сшивает модель без подгонки карт к модели. Основание — разбор миски 03.12 (Г-8 в
  * docs/hypotheses.md): с положениями слежения карты глубины кривые, с положениями по кадрам модель ровная
  * и не плывёт по масштабу. Масштаб и система — как у слежения на старте съёмки.
  * <p>
+ * С 0.24 — с ограничением времени и прерыванием: стул 03.12 (скан №9) простоял на расчёте положений больше
+ * 10 минут. Расчёт положений — не дольше 4 минут, глубина и сшивание — ещё не дольше 3; для длинных съёмок
+ * берётся не больше 200 кадров (каждый k-й); пошаговый расчёт — только если на него осталось время.
+ * Прервано или не уложилось — остаётся живая модель.
+ * <p>
  * Работает в папке живой съёмки: kf/ (кадры и keyframes.csv), live_log.txt. Пишет refined_model.ply,
- * refine_poses.csv и sfm/ (poses.csv — положения по кадрам, refine_log.txt — ход расчёта); большие
- * промежуточные файлы удаляет. Минута-две на телефоне; вызывать не из потока экрана.
+ * refine_poses.csv и sfm/ (poses.csv — положения по кадрам, refine_log.txt — ход расчёта, пишется после
+ * каждого шага); большие промежуточные файлы удаляет. Вызывать не из потока экрана.
  */
 final class Refine {
     interface Note {
         void say(String s);
     }
 
+    static final int MAX_FRAMES = 150;                 // больше кадров расчёту положений не даём
+    static final long SFM_BUDGET_MS = 4 * 60_000L;     // на положения по кадрам
+    static final long DEPTH_BUDGET_MS = 3 * 60_000L;   // на глубину заново и сшивание
+
     private final Context ctx;
     private final File dir, kf, work, img, mvg;
     private final Note note;
     private final StringBuilder log = new StringBuilder();
     private final int threads = Math.max(2, Runtime.getRuntime().availableProcessors());
+    private final long t0 = SystemClock.elapsedRealtime();
+    private final long deadline = t0 + SFM_BUDGET_MS;
+    private volatile boolean cancelled;
+    private volatile Process current;
 
     Refine(Context ctx, File liveDir, Note note) {
         this.ctx = ctx;
@@ -54,10 +68,24 @@ final class Refine {
         mvg = new File(work, "m");
     }
 
+    /** Прервать (из любого потока): идущая программа расчёта останавливается, остаётся живая модель. */
+    void cancel() {
+        cancelled = true;
+        Process p = current;
+        if (p != null) p.destroy();
+        LiveFusion.cancelRefine();
+    }
+
+    /** Сколько идёт уточнение, «м:сс». */
+    String elapsed() {
+        long s = (SystemClock.elapsedRealtime() - t0) / 1000;
+        return String.format(Locale.US, "%d:%02d", s / 60, s % 60);
+    }
+
     /** Шаг уточнения: на экран и в журнал на диске (журнал пишется сразу — видно, где прервалось). */
     private void step(String s) {
         note.say(s);
-        log.append("== ").append(s).append('\n');
+        log.append("== ").append(elapsed()).append(' ').append(s).append('\n');
         persist();
     }
 
@@ -70,14 +98,14 @@ final class Refine {
 
     /** Уточнить; up — «верх» в системе слежения (или null). Возвращает отчёт; модель — refined_model.ply, если вышла. */
     String run(double[] up) {
-        long t0 = SystemClock.elapsedRealtime();
         String r;
         try {
             r = steps(up);
         } catch (Throwable t) {
             r = "уточнение: ошибка " + t;
         }
-        r += String.format(Locale.US, " (всего %.0f с)", (SystemClock.elapsedRealtime() - t0) / 1000.0);
+        if (cancelled && !r.contains("прерван")) r += " — прервано";
+        r += " (всего " + elapsed() + ")";
         log.append(r).append('\n');
         persist();
         // большое (признаки, пары, копии кадров, промежуточные облака) — не нужно
@@ -87,18 +115,26 @@ final class Refine {
             File[] l = new File(work, sub).listFiles();
             if (l != null) for (File f : l) if (!f.getName().equals("poses.json")) deleteRec(f);
         }
+        File[] l = work.listFiles((d, n) -> n.startsWith("out_") && n.endsWith(".txt"));
+        if (l != null) for (File f : l) deleteRec(f);
         return r;
     }
 
     private String steps(double[] up) throws Exception {
         if (!new File(bin("SfM")).exists()) return "уточнение: в этой сборке нет программ расчёта";
-        File[] ppm = kf.listFiles((d, n) -> n.startsWith("kf_") && n.endsWith(".ppm"));
-        if (ppm == null || ppm.length < 20) return "уточнение: мало ключевых кадров (" + (ppm == null ? 0 : ppm.length) + ")";
-        Arrays.sort(ppm);
+        File[] all = kf.listFiles((d, n) -> n.startsWith("kf_") && n.endsWith(".ppm"));
+        if (all == null || all.length < 20) return "уточнение: мало ключевых кадров (" + (all == null ? 0 : all.length) + ")";
+        Arrays.sort(all);
+        // длинная съёмка — каждый k-й кадр: расчёт положений растёт быстрее числа кадров
+        final int every = (all.length + MAX_FRAMES - 1) / MAX_FRAMES;
+        List<File> use = new ArrayList<>();
+        for (int i = 0; i < all.length; i += every) use.add(all[i]);
+        final int n = use.size();
         deleteRec(work);
         if (!img.mkdirs() || !mvg.mkdirs()) return "уточнение: не создать рабочую папку";
+        log.append(String.format(Locale.US, "кадров %d, в расчёт %d%s\n", all.length, n, every > 1 ? " (каждый " + every + "-й)" : ""));
         // только цветные кадры (в kf/ рядом лежат карты глубины — расчёту они не нужны)
-        for (File f : ppm) {
+        for (File f : use) {
             File to = new File(img, f.getName());
             try {
                 Files.createLink(to.toPath(), f.toPath());
@@ -108,33 +144,35 @@ final class Refine {
         }
         double[] k = intrinsics();
         if (k == null) return "уточнение: нет калибровки в keyframes.csv";
-        final int n = ppm.length;
         String sfmData = new File(mvg, "sfm_data.json").getPath();
         step("положения по кадрам: признаки (1 из 4)");
         if (!run("SfMInit_ImageListing", "-i", img.getPath(), "-o", mvg.getPath(), "-k",
                 String.format(Locale.US, "%.4f;0;%.4f;0;%.4f;%.4f;0;0;1", k[0], k[2], k[1], k[3]), "-c", "1", "-g", "1"))
-            return "уточнение: не составился список кадров";
+            return stop("не составился список кадров");
         // SIFT с увеличением кадра (ULTRA): на кадрах 320×240 иначе ~40 точек на кадр и расчёт не сходится
         if (!run("ComputeFeatures", "-i", sfmData, "-o", mvg.getPath(), "-m", "SIFT", "-p", "ULTRA", "-n", String.valueOf(threads)))
-            return "уточнение: не посчитались признаки";
+            return stop("не посчитались признаки");
         // пары: каждый кадр с 8 следующими (соседи по времени) + редкая сетка «все со всеми» — для замыкания круга
         File pairs = new File(work, "pairs.txt");
-        int np = writePairs(pairs, n, 8, Math.max(4, n / 60));
+        int np = writePairs(pairs, n, 8, Math.max(4, n / 50));
         step("положения по кадрам: сопоставление (2 из 4)");
         if (!run("ComputeMatches", "-i", sfmData, "-p", pairs.getPath(), "-o", new File(mvg, "matches.putative.bin").getPath(), "-n", "AUTO"))
-            return "уточнение: не сопоставились кадры";
+            return stop("не сопоставились кадры");
         if (!run("GeometricFilter", "-i", sfmData, "-m", new File(mvg, "matches.putative.bin").getPath(), "-g", "e", "-o",
                 new File(mvg, "matches.e.bin").getPath()))
-            return "уточнение: не прошла проверка сопоставлений";
+            return stop("не прошла проверка сопоставлений");
         step("положения по кадрам: расчёт (3 из 4)");
-        // общий расчёт быстрее; если он поставил не все кадры — пошаговый (медленнее, но надёжнее)
+        // общий расчёт быстрее; если он поставил не все кадры и время есть — пошаговый (медленнее, но надёжнее)
         Map<Integer, double[]> poses = solve("GLOBAL", "r");
-        if (poses.size() < 0.95 * n) {
+        if (poses.size() < 0.95 * n && !cancelled && deadline - SystemClock.elapsedRealtime() > 60_000) {
             log.append(String.format(Locale.US, "общий расчёт поставил %d из %d кадров — пошаговый\n", poses.size(), n));
             Map<Integer, double[]> p2 = solve("INCREMENTAL", "r2");
             if (p2.size() > poses.size()) poses = p2;
         }
-        if (poses.size() < 20) return String.format(Locale.US, "уточнение: по кадрам сошлось %d из %d — мало", poses.size(), n);
+        if (cancelled) return "уточнение: прервано";
+        if (poses.size() < Math.max(20, n / 2))
+            return String.format(Locale.US, "уточнение: по кадрам сошлось %d из %d — мало%s", poses.size(), n,
+                    SystemClock.elapsedRealtime() > deadline ? " (вышло время)" : "");
         File pc = new File(work, "poses.csv");
         try (Writer w = new OutputStreamWriter(new FileOutputStream(pc), StandardCharsets.US_ASCII)) {
             for (Map.Entry<Integer, double[]> e : poses.entrySet()) {
@@ -143,15 +181,35 @@ final class Refine {
                 w.write(s.append('\n').toString());
             }
         }
-        String head = String.format(Locale.US, "положения по кадрам: %d из %d (пар %d)", poses.size(), n, np);
+        String head = String.format(Locale.US, "положения по кадрам: %d из %d (пар %d, %s)", poses.size(), n, np, elapsed());
         log.append(head).append('\n');
         step("глубина заново (4 из 4)");
-        long t = SystemClock.elapsedRealtime();
-        String r = LiveFusion.refine(kf.getPath(), new File(dir, "live_log.txt").getPath(), pc.getPath(),
-                new File(dir, "refined_model.ply").getPath(), threads, up,
-                (d, tot) -> note.say(String.format(Locale.US, "глубина заново (4 из 4): %d из %d кадров", d, tot)));
-        log.append(String.format(Locale.US, "  [уточнение: %.0f с]\n", (SystemClock.elapsedRealtime() - t) / 1000.0));
+        // своё время на глубину: по его истечении (или по «прервать») движок вернётся, не записав модель
+        final long depthDeadline = SystemClock.elapsedRealtime() + DEPTH_BUDGET_MS;
+        final java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean(false);
+        Thread watchdog = new Thread(() -> {
+            while (!done.get()) {
+                if (cancelled || SystemClock.elapsedRealtime() > depthDeadline) {
+                    LiveFusion.cancelRefine();
+                    return;
+                }
+                SystemClock.sleep(500);
+            }
+        }, "refine-watchdog");
+        watchdog.start();
+        String r;
+        try {
+            r = LiveFusion.refine(kf.getPath(), new File(dir, "live_log.txt").getPath(), pc.getPath(),
+                    new File(dir, "refined_model.ply").getPath(), threads, up,
+                    (d, tot) -> note.say(String.format(Locale.US, "глубина заново (4 из 4): %d из %d кадров", d, tot)));
+        } finally {
+            done.set(true);
+        }
         return head + "; " + r;
+    }
+
+    private String stop(String why) {
+        return "уточнение: " + (cancelled ? "прервано" : SystemClock.elapsedRealtime() > deadline ? "не уложилось во время (" + why + ")" : why);
     }
 
     /** Расчёт положений (GLOBAL или INCREMENTAL) в подпапку out; положения по номеру кадра: R (9, мир→камера), центр (3). */
@@ -223,38 +281,61 @@ final class Refine {
         return ctx.getApplicationInfo().nativeLibraryDir + "/libomvg_" + tool + ".so";
     }
 
-    /** Запустить программу расчёта; в журнал — последние строки её вывода (без полос прогресса). */
+    /**
+     * Запустить программу расчёта. Вывод — в файл (в журнал — последние строки без полос прогресса).
+     * Останавливается, если вышло время расчёта положений или уточнение прервали.
+     */
     private boolean run(String tool, String... args) throws Exception {
+        if (cancelled || SystemClock.elapsedRealtime() > deadline) return false;
         List<String> cmd = new ArrayList<>();
         cmd.add(bin(tool));
         cmd.addAll(Arrays.asList(args));
-        ProcessBuilder pb = new ProcessBuilder(cmd).directory(work).redirectErrorStream(true);
+        File out = new File(work, "out_" + tool + ".txt");
+        ProcessBuilder pb = new ProcessBuilder(cmd).directory(work).redirectErrorStream(true)
+                .redirectOutput(ProcessBuilder.Redirect.to(out));
         pb.environment().put("TMPDIR", ctx.getCacheDir().getPath());
         pb.environment().put("LD_LIBRARY_PATH", ctx.getApplicationInfo().nativeLibraryDir);
         long t = SystemClock.elapsedRealtime();
         Process p = pb.start();
-        ArrayList<String> tail = new ArrayList<>();
-        StringBuilder line = new StringBuilder();
-        try (InputStream is = new java.io.BufferedInputStream(p.getInputStream())) {
-            int ch;
-            while ((ch = is.read()) != -1) {
-                if (ch == '\n' || ch == '\r') {
-                    if (line.length() > 0) {
-                        String s = line.toString();
-                        if (!s.matches("[\\s*|0-9%-]*")) {
-                            tail.add(s);
-                            if (tail.size() > 12) tail.remove(0);
-                        }
-                        line.setLength(0);
-                    }
-                } else if (line.length() < 300) line.append((char) ch);
+        current = p;
+        boolean killed = false;
+        try {
+            while (!p.waitFor(1, TimeUnit.SECONDS)) {
+                if (cancelled || SystemClock.elapsedRealtime() > deadline) {
+                    p.destroy();
+                    if (!p.waitFor(3, TimeUnit.SECONDS)) p.destroyForcibly();
+                    killed = true;
+                    break;
+                }
             }
+        } finally {
+            current = null;
         }
-        int code = p.waitFor();
-        log.append(String.format(Locale.US, "[%s: код %d, %.1f с]\n", tool, code, (SystemClock.elapsedRealtime() - t) / 1000.0));
-        for (String s : tail) log.append("  ").append(s).append('\n');
+        int code = killed ? -1 : p.exitValue();
+        log.append(String.format(Locale.US, "[%s: %s, %.1f с]\n", tool,
+                killed ? (cancelled ? "прервано" : "остановлено — вышло время") : "код " + code,
+                (SystemClock.elapsedRealtime() - t) / 1000.0));
+        for (String s : tail(out, 12)) log.append("  ").append(s).append('\n');
         persist();
-        return code == 0;
+        return !killed && code == 0;
+    }
+
+    /** Последние строки вывода программы — без полос прогресса. */
+    private static List<String> tail(File f, int max) {
+        List<String> res = new ArrayList<>();
+        try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
+            long len = r.length(), from = Math.max(0, len - 16384);
+            byte[] b = new byte[(int) (len - from)];
+            r.seek(from);
+            r.readFully(b);
+            for (String s : new String(b, StandardCharsets.UTF_8).split("[\r\n]+")) {
+                if (s.isEmpty() || s.matches("[\\s*|0-9%-]*")) continue;
+                res.add(s.length() > 300 ? s.substring(0, 300) : s);
+                if (res.size() > max) res.remove(0);
+            }
+        } catch (Throwable ignored) {
+        }
+        return res;
     }
 
     private static void deleteRec(File f) {

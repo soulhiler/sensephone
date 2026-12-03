@@ -192,7 +192,8 @@ std::string refineScan(const RefineIn& in, bool* okOut) {
     std::sort(reg.begin(), reg.end(), [&](int a, int b) { return kfs[a].tns < kfs[b].tns; });
     std::snprintf(buf, sizeof buf, "уточнение: кадров %d, по снимкам сошлось %d", (int)kfs.size(), (int)reg.size());
     rep += buf;
-    if ((int)reg.size() < 20 || reg.size() < kfs.size() / 2) return rep + " — мало, модель не уточняю";
+    // кадров в расчёт могли дать не все (длинная съёмка — каждый k-й), поэтому порог — по числу, а долю проверяет вызывающий
+    if ((int)reg.size() < 20) return rep + " — мало, модель не уточняю";
     // ---- в систему и масштаб слежения на старте: подобие по первым кадрам (там слежение точнее всего)
     const int n0 = std::max(10, (int)reg.size() / 12);
     std::vector<V3> A, B;
@@ -263,6 +264,10 @@ std::string refineScan(const RefineIn& in, bool* okOut) {
     long long wN = 0;
     for (size_t q = 0; q < reg.size(); q++) {
         RKF& k = kfs[reg[q]];
+        if (in.cancel && in.cancel->load()) {
+            std::snprintf(buf, sizeof buf, "; прервано на %d из %d кадров — модель не уточнена", (int)q, (int)reg.size());
+            return rep + buf;
+        }
         if (in.progress) in.progress((int)q, (int)reg.size());
         // кадры, которые как опоры больше не понадобятся, — из памяти
         for (auto it = gray.begin(); it != gray.end();) {

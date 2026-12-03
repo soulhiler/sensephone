@@ -1,6 +1,8 @@
 // Мост Java ↔ ядро живой модели.
 #include <jni.h>
 
+#include <atomic>
+
 #include "lf_engine.h"
 #include "lf_refine.h"
 
@@ -128,6 +130,13 @@ JNIEXPORT void JNICALL Java_ra_scan3d_probe_LiveFusion_nDestroy(JNIEnv*, jclass,
     delete E(h);
 }
 
+static std::atomic<bool> g_refineCancel{false};
+
+// Прервать идущее уточнение (из любого потока): оно вернётся на следующем кадре, модель не запишет.
+JNIEXPORT void JNICALL Java_ra_scan3d_probe_LiveFusion_nRefineCancel(JNIEnv*, jclass) {
+    g_refineCancel = true;
+}
+
 // Уточнение модели после съёмки (lf_refine): положения кадров по снимкам → глубина заново → модель заново.
 // progress — объект с методом step(int done, int total); вызывается в этом же потоке.
 JNIEXPORT jstring JNICALL Java_ra_scan3d_probe_LiveFusion_nRefine(JNIEnv* env, jclass, jstring kfDir, jstring logPath,
@@ -147,6 +156,8 @@ JNIEXPORT jstring JNICALL Java_ra_scan3d_probe_LiveFusion_nRefine(JNIEnv* env, j
     in.outPly = str(out);
     in.threads = threads > 0 ? threads : 4;
     if (up && env->GetArrayLength(up) >= 3) env->GetDoubleArrayRegion(up, 0, 3, in.up);
+    g_refineCancel = false;
+    in.cancel = &g_refineCancel;
     jmethodID mid = nullptr;
     if (progress) mid = env->GetMethodID(env->GetObjectClass(progress), "step", "(II)V");
     if (mid) in.progress = [env, progress, mid](int d, int t) { env->CallVoidMethod(progress, mid, d, t); };

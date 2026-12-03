@@ -137,7 +137,8 @@ public class ScansActivity extends Activity {
             if (b) {
                 String n = CaptureActivity.busyName, note = CaptureActivity.workNote;
                 busy.setText("Скан " + title(n) + " ещё обрабатывается" + (note.isEmpty() ? "" : ": " + note)
-                        + ". Его файлы допишутся — список обновится сам.");
+                        + CaptureActivity.busyElapsed() + ". Его файлы допишутся — список обновится сам."
+                        + (CaptureActivity.activeRefine != null ? " Прервать уточнение — дважды «Старт» на экране съёмки." : ""));
                 busy.setVisibility(View.VISIBLE);
             } else {
                 busy.setVisibility(View.GONE);

@@ -94,6 +94,18 @@ public class CaptureActivity extends Activity implements SensorEventListener {
     static volatile String busyName = "";      // её рабочую папку уборка остатков не трогает
     static volatile String refiningName = "";  // скан, модель которого сейчас уточняется (для экрана «Сканы»)
     static volatile String workNote = "";      // что сейчас делается после съёмки (строка состояния, «Сканы»)
+    static volatile Refine activeRefine;       // идущее уточнение — его можно прервать
+    static volatile long workSince;            // с какого момента идёт работа после съёмки (для «м:сс»)
+    private long lastBusyTap;                  // «Старт» во время работы после съёмки: второе нажатие за 5 с — прервать
+    private volatile String busyHint = "";     // подсказка на 5 с после такого нажатия
+
+    /** Сколько идёт работа после съёмки, « · м:сс» (пусто, если не идёт). */
+    static String busyElapsed() {
+        long t = workSince;
+        if (!afterScan || t == 0) return "";
+        long s = (android.os.SystemClock.elapsedRealtime() - t) / 1000;
+        return String.format(Locale.US, " · %d:%02d", s / 60, s % 60);
+    }
     private static final long STILL_WINDOW_NS = 120_000_000L; // сколько телефон должен быть спокоен перед снимком
     private static final String CAM = "0";
     private static final int REQ_CAMERA = 1;
@@ -650,7 +662,17 @@ public class CaptureActivity extends Activity implements SensorEventListener {
 
     private void startScan() {
         if (afterScan) {
-            camError = "подождите: " + (workNote.isEmpty() ? "сохраняю прошлую съёмку" : workNote);
+            long now = android.os.SystemClock.elapsedRealtime();
+            Refine r = activeRefine;
+            if (r != null && now - lastBusyTap < 5000) {
+                r.cancel();
+                lastBusyTap = 0;
+                busyHint = "прерываю уточнение — останется живая модель";
+            } else {
+                lastBusyTap = now;
+                busyHint = r != null ? "новая съёмка — после уточнения; прервать его: ещё раз «Старт» в течение 5 с (останется живая модель)"
+                        : "новая съёмка — после того как сохранится прошлая";
+            }
             return;
         }
         TotalCaptureResult r = lastPrev;
@@ -1256,7 +1278,11 @@ public class CaptureActivity extends Activity implements SensorEventListener {
                         1e9 / lockedExp, lockedIso, distCm(lockedFocus), dark ? "  — МАЛО СВЕТА" : ""));
             }
             if (!lastShotNote.isEmpty()) s.append('\n').append(lastShotNote).append('\n');
-            String note = afterScan && !workNote.isEmpty() ? workNote : liveNote;
+            String note = afterScan && !workNote.isEmpty() ? workNote + busyElapsed() : liveNote;
+            if (afterScan && !busyHint.isEmpty() && android.os.SystemClock.elapsedRealtime() - lastBusyTap < 5000)
+                note = note + "\n" + busyHint;
+            else if (afterScan && busyHint.startsWith("прерываю")) note = note + "\n" + busyHint;
+            else busyHint = "";
             if (!note.isEmpty()) s.append('\n').append(note).append('\n');
             status.setText(s);
             lostAlarm();
@@ -1401,6 +1427,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
      * лежат в папке скана. Новая съёмка не начинается, пока это не закончится (afterScan).
      */
     private void afterScanJob(LiveFusion f, String path, String name, long delayMs) {
+        workSince = android.os.SystemClock.elapsedRealtime();
         try {
             LiveResult lr = null;
             if (f != null) {
@@ -1416,10 +1443,14 @@ public class CaptureActivity extends Activity implements SensorEventListener {
                 refiningName = name;
                 try {
                     double[] up = lr.vol != null && lr.vol.length >= 7 ? new double[]{lr.vol[4], lr.vol[5], lr.vol[6]} : null;
-                    workNote = "уточняю модель по кадрам (минута-две)…";
-                    refNote = new Refine(this, lr.dir, st -> workNote = "уточняю модель: " + st).run(up);
+                    workNote = "уточняю модель по кадрам (до 7 мин)…";
+                    Refine r = new Refine(this, lr.dir, st -> workNote = "уточняю модель: " + st);
+                    activeRefine = r;
+                    refNote = r.run(up);
                 } catch (Throwable t) {
                     refNote = "уточнение: ошибка " + t;
+                } finally {
+                    activeRefine = null;
                 }
                 File rf = new File(lr.dir, "refined_model.ply");
                 // уточнённая модель — на место живой (тот же файл); живая — в архив разбора
@@ -1446,6 +1477,7 @@ public class CaptureActivity extends Activity implements SensorEventListener {
             refiningName = "";
             workNote = "";
             busyName = "";
+            workSince = 0;
             afterScan = false;
         }
     }

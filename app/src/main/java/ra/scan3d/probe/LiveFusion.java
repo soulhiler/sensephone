@@ -187,8 +187,14 @@ final class LiveFusion {
         return nRefine(kfDir, log, poses, outPly, threads, up, p);
     }
 
+    /** Прервать идущее уточнение: оно вернётся на следующем кадре и модель не запишет. */
+    static void cancelRefine() {
+        if (available) nRefineCancel();
+    }
+
     private static native String nRefine(String kfDir, String log, String poses, String out, int threads, double[] up,
                                          RefineProgress p);
+    private static native void nRefineCancel();
     private static native long nCreate(int w, int h, double fx, double fy, double cx, double cy, double focusM,
                                        double expNs, int orient, String dir, int volN, int threads, boolean anchors);
     private static native void nAnchorPhoto(long h, int id, long t);
