@@ -357,7 +357,8 @@ int main(int argc, char** argv) {
             if (n < prm.scaleFrom) prm.sigScale = 1e-5;   // пока модель видна с немногих мест — масштаб не трогать
             Ti = corr;
             ok = alignProjective(vol, depth, K, P, Ti, prm, st, 2);
-            if (ok) corr = blendToward(corr, Ti, prm.drift, Ti.apply(st.pc));
+            static const double driftS = std::getenv("LF_DRIFTS") ? std::atof(std::getenv("LF_DRIFTS")) : -1;   // доля масштаба в дрейфе
+            if (ok) corr = blendToward(corr, Ti, prm.drift, Ti.apply(st.pc), driftS);
             // карта видит построенное, но не сошлась — не вплавлять (иначе второй слой). Режим skip: только при скачке
             // или если стало хуже; если карта видит новое место — вплавлять.
             if (!ok && skip && (std::strcmp(st.why, "слишком большой скачок") == 0 || std::strcmp(st.why, "не стало лучше") == 0)) fuse = false;
