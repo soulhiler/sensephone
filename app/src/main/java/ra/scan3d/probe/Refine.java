@@ -31,9 +31,14 @@ import java.util.concurrent.TimeUnit;
  * и не плывёт по масштабу. Масштаб и система — как у слежения на старте съёмки.
  * <p>
  * С 0.24 — с ограничением времени и прерыванием: стул 03.12 (скан №9) простоял на расчёте положений больше
- * 10 минут. Расчёт положений — не дольше 4 минут, глубина и сшивание — ещё не дольше 3; для длинных съёмок
- * берётся не больше 200 кадров (каждый k-й); пошаговый расчёт — только если на него осталось время.
- * Прервано или не уложилось — остаётся живая модель.
+ * 10 минут. Прервано или не уложилось — остаётся живая модель.
+ * <p>
+ * С 0.26 — снова все кадры (до 400) и вторая попытка с другими признаками. Белая коробка на глянцевом столе
+ * 04.12 (скан №11): из каждого третьего кадра (так было с 0.24) по SIFT сошлось 13 из 106, по всем кадрам — 106
+ * из 316, а по признакам AKAZE на всех кадрах — 205 (общий расчёт) и 254 (пошаговый). На миске и стуле SIFT
+ * сходится почти полностью (241–244 из 244, 195 из 196) — он остаётся первым. Медленность телефона, ради которой
+ * кадры прореживались, исправлена в 0.25 (служба на переднем плане): на коробке все шаги по 106 кадрам — 47 с.
+ * Время на положения — до 8 минут (две попытки), на глубину и сшивание — ещё до 3.
  * <p>
  * Работает в папке живой съёмки: kf/ (кадры и keyframes.csv), live_log.txt. Пишет refined_model.ply,
  * refine_poses.csv и sfm/ (poses.csv — положения по кадрам, refine_log.txt — ход расчёта, пишется после
@@ -44,12 +49,13 @@ final class Refine {
         void say(String s);
     }
 
-    static final int MAX_FRAMES = 150;                 // больше кадров расчёту положений не даём
-    static final long SFM_BUDGET_MS = 4 * 60_000L;     // на положения по кадрам
+    static final int MAX_FRAMES = 400;                 // больше кадров расчёту положений не даём (прореживание рвёт связи)
+    static final long SFM_BUDGET_MS = 8 * 60_000L;     // на положения по кадрам (обе попытки)
+    static final double SECOND_TRY_BELOW = 0.8;        // по SIFT сошлось меньше этой доли кадров — вторая попытка, AKAZE
     static final long DEPTH_BUDGET_MS = 3 * 60_000L;   // на глубину заново и сшивание
 
     private final Context ctx;
-    private final File dir, kf, work, img, mvg;
+    private final File dir, kf, work, img, mvg, mvg2;
     private final Note note;
     private final StringBuffer log = new StringBuffer();   // пишут два потока: расчёт и события экрана
     private final int threads = Math.max(2, Runtime.getRuntime().availableProcessors());
@@ -66,6 +72,7 @@ final class Refine {
         work = new File(liveDir, "sfm");
         img = new File(work, "img");
         mvg = new File(work, "m");
+        mvg2 = new File(work, "m2");
     }
 
     /** Прервать (из любого потока): идущая программа расчёта останавливается, остаётся живая модель. */
@@ -128,7 +135,8 @@ final class Refine {
         // большое (признаки, пары, копии кадров, промежуточные облака) — не нужно
         deleteRec(img);
         deleteRec(mvg);
-        for (String sub : new String[]{"r", "r2"}) {
+        deleteRec(mvg2);
+        for (String sub : new String[]{"r", "r2", "r3", "r4"}) {
             File[] l = new File(work, sub).listFiles();
             if (l != null) for (File f : l) if (!f.getName().equals("poses.json")) deleteRec(f);
         }
@@ -166,25 +174,21 @@ final class Refine {
         if (!run("SfMInit_ImageListing", "-i", img.getPath(), "-o", mvg.getPath(), "-k",
                 String.format(Locale.US, "%.4f;0;%.4f;0;%.4f;%.4f;0;0;1", k[0], k[2], k[1], k[3]), "-c", "1", "-g", "1"))
             return stop("не составился список кадров");
-        // SIFT с увеличением кадра (ULTRA): на кадрах 320×240 иначе ~40 точек на кадр и расчёт не сходится
-        if (!run("ComputeFeatures", "-i", sfmData, "-o", mvg.getPath(), "-m", "SIFT", "-p", "ULTRA", "-n", String.valueOf(threads)))
-            return stop("не посчитались признаки");
         // пары: каждый кадр с 8 следующими (соседи по времени) + редкая сетка «все со всеми» — для замыкания круга
         File pairs = new File(work, "pairs.txt");
         int np = writePairs(pairs, n, 8, Math.max(4, n / 50));
-        step("положения по кадрам: сопоставление (2 из 4)");
-        if (!run("ComputeMatches", "-i", sfmData, "-p", pairs.getPath(), "-o", new File(mvg, "matches.putative.bin").getPath(), "-n", "AUTO"))
-            return stop("не сопоставились кадры");
-        if (!run("GeometricFilter", "-i", sfmData, "-m", new File(mvg, "matches.putative.bin").getPath(), "-g", "e", "-o",
-                new File(mvg, "matches.e.bin").getPath()))
-            return stop("не прошла проверка сопоставлений");
-        step("положения по кадрам: расчёт (3 из 4)");
-        // общий расчёт быстрее; если он поставил не все кадры и время есть — пошаговый (медленнее, но надёжнее)
-        Map<Integer, double[]> poses = solve("GLOBAL", "r");
-        if (poses.size() < 0.95 * n && !cancelled && deadline - SystemClock.elapsedRealtime() > 60_000) {
-            log.append(String.format(Locale.US, "общий расчёт поставил %d из %d кадров — пошаговый\n", poses.size(), n));
-            Map<Integer, double[]> p2 = solve("INCREMENTAL", "r2");
-            if (p2.size() > poses.size()) poses = p2;
+        // SIFT с увеличением кадра (ULTRA): на кадрах 320×240 иначе ~40 точек на кадр и расчёт не сходится
+        Map<Integer, double[]> poses = pass("SIFT", mvg, "r", "r2", sfmData, pairs, n, "");
+        String used = "SIFT";
+        if (poses == null) return stop("не посчитались признаки или сопоставления");
+        // вторая попытка — признаки другого рода (AKAZE): на белом и глянцевом SIFT теряет связи между кадрами
+        if (poses.size() < SECOND_TRY_BELOW * n && !cancelled && deadline - SystemClock.elapsedRealtime() > 120_000) {
+            log.append(String.format(Locale.US, "по SIFT сошлось %d из %d — вторая попытка, признаки AKAZE\n", poses.size(), n));
+            Map<Integer, double[]> p2 = pass("AKAZE_FLOAT", mvg2, "r3", "r4", sfmData, pairs, n, "вторая попытка, ");
+            if (p2 != null && p2.size() > poses.size()) {
+                poses = p2;
+                used = "AKAZE";
+            }
         }
         if (cancelled) return "уточнение: прервано";
         if (poses.size() < Math.max(20, n / 2))
@@ -198,7 +202,8 @@ final class Refine {
                 w.write(s.append('\n').toString());
             }
         }
-        String head = String.format(Locale.US, "положения по кадрам: %d из %d (пар %d, %s)", poses.size(), n, np, elapsed());
+        String head = String.format(Locale.US, "положения по кадрам: %d из %d (пар %d, признаки %s, %s)", poses.size(), n, np, used,
+                elapsed());
         log.append(head).append('\n');
         step("глубина заново (4 из 4)");
         // своё время на глубину: по его истечении (или по «прервать») движок вернётся, не записав модель
@@ -236,12 +241,41 @@ final class Refine {
         return "уточнение: " + (cancelled ? "прервано" : SystemClock.elapsedRealtime() > deadline ? "не уложилось во время (" + why + ")" : why);
     }
 
-    /** Расчёт положений (GLOBAL или INCREMENTAL) в подпапку out; положения по номеру кадра: R (9, мир→камера), центр (3). */
-    private Map<Integer, double[]> solve(String how, String out) throws Exception {
+    /**
+     * Одна попытка: признаки рода method в папку m, сопоставление по парам, проверка геометрией, общий расчёт и при
+     * нужде пошаговый (в подпапки outG, outI). null — не дошло до расчёта (программа упала, прервали, вышло время).
+     */
+    private Map<Integer, double[]> pass(String method, File m, String outG, String outI, String sfmData, File pairs, int n,
+                                        String tag) throws Exception {
+        if (!m.isDirectory() && !m.mkdirs()) return null;
+        if (!tag.isEmpty()) step("положения по кадрам: " + tag + "признаки (3 из 4)");
+        if (!run("ComputeFeatures", "-i", sfmData, "-o", m.getPath(), "-m", method, "-p", "ULTRA", "-n", String.valueOf(threads)))
+            return null;
+        step("положения по кадрам: " + tag + "сопоставление (" + (tag.isEmpty() ? 2 : 3) + " из 4)");
+        if (!run("ComputeMatches", "-i", sfmData, "-p", pairs.getPath(), "-o", new File(m, "matches.putative.bin").getPath(), "-n", "AUTO"))
+            return null;
+        if (!run("GeometricFilter", "-i", sfmData, "-m", new File(m, "matches.putative.bin").getPath(), "-g", "e", "-o",
+                new File(m, "matches.e.bin").getPath()))
+            return null;
+        step("положения по кадрам: " + tag + "расчёт (3 из 4)");
+        // общий расчёт быстрее; если он поставил не все кадры и время есть — пошаговый (медленнее, но надёжнее: на
+        // прореженной миске общий поставил 41 из 122, пошаговый — все). Если связи между кадрами распались, пошаговый
+        // кончается за секунды
+        Map<Integer, double[]> poses = solve("GLOBAL", m, outG);
+        if (poses.size() < 0.95 * n && !cancelled && deadline - SystemClock.elapsedRealtime() > 60_000) {
+            log.append(String.format(Locale.US, "общий расчёт поставил %d из %d кадров — пошаговый\n", poses.size(), n));
+            Map<Integer, double[]> p2 = solve("INCREMENTAL", m, outI);
+            if (p2.size() > poses.size()) poses = p2;
+        }
+        return poses;
+    }
+
+    /** Расчёт положений (GLOBAL или INCREMENTAL) по сопоставлениям из m в подпапку out; положения по номеру кадра: R (9, мир→камера), центр (3). */
+    private Map<Integer, double[]> solve(String how, File m, String out) throws Exception {
         Map<Integer, double[]> res = new TreeMap<>();
         File o = new File(work, out);
         if (!o.mkdirs() && !o.isDirectory()) return res;
-        if (!run("SfM", "-s", how, "-i", new File(mvg, "sfm_data.json").getPath(), "-m", mvg.getPath(), "-M", "matches.e.bin",
+        if (!run("SfM", "-s", how, "-i", new File(mvg, "sfm_data.json").getPath(), "-m", m.getPath(), "-M", "matches.e.bin",
                 "-o", o.getPath(), "-f", "NONE")) return res;
         File js = new File(o, "poses.json");
         if (!run("ConvertSfM_DataFormat", "-i", new File(o, "sfm_data.bin").getPath(), "-o", js.getPath(), "-V", "-E")) return res;
