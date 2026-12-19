@@ -4,6 +4,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <map>
 #include <memory>
@@ -182,6 +183,19 @@ private:
     size_t fusedBytes_ = 0;
     bool oldAlign_ = std::getenv("LF_ALIGN_OLD") != nullptr; // для сравнения на компьютере
     AlignParams alignPrm_;
+    // С 0.27 подгонка к модели только измеряется и пишется в журнал, но не применяется: на миске и коробке модель
+    // без неё та же, а положения камер с ней дальше от правды, и поправка неустойчива (docs/hypotheses.md, Г-14).
+    // LF_ALIGN_APPLY=1 — применять, как до 0.27 (для сравнения на компьютере).
+    bool alignApply_ = std::getenv("LF_ALIGN_APPLY") != nullptr;
+    // С 0.27 — фильтр согласия по прошлым картам перед вплавлением (Г-13); допуск — доля глубины, LF_SUPPORT=0 — без него
+    float supportTol_ = std::getenv("LF_SUPPORT") ? (float)std::atof(std::getenv("LF_SUPPORT")) : 0.015f;
+    struct SupportPast {
+        ImgF d;
+        Cam K;
+        Pose P;
+    };
+    std::deque<SupportPast> supportPast_;   // последние карты (в масштабе и системе слежения), до 12
+    long long supportPts_ = 0, supportKept_ = 0;
     double wTypSum_ = 0;   // обычный вес вплавленной карты — для порога «ячейку модели уже видели»
     int wTypN_ = 0;
     bool refuseOff_ = false;               // памяти на хранение карт не хватило — якоря больше не применяются

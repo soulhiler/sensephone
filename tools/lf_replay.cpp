@@ -8,7 +8,9 @@
 //          для прикладывания
 //   skip — не вплавлять карты, которые видят построенное, но не сошлись с ним (иначе они дают второй слой)
 //   Переменные окружения: LF_ALPHA (доля сдвига общей поправки к поправке карты), LF_MINWREL / LF_MINW (порог
-//   «уже видели»), LF_SIG*, LF_MAX* (см. lf_align.h), LF_KFSTEP / LF_KFOFF (брать каждую k-ю карту).
+//   «уже видели»), LF_SIG*, LF_MAX* (см. lf_align.h), LF_KFSTEP / LF_KFOFF (брать каждую k-ю карту),
+//   LF_SUPPORT=<допуск> — фильтр согласия по 8 прошлым картам перед вплавлением, как вживую с 0.27 (0.015).
+//   Живая съёмка 0.27 — режим none с LF_SUPPORT=0.015 (подгонка только измеряется).
 //   Пишет replay.csv (по карте: сошлась ли, почему нет), replay_T.csv (поправка каждой карты), replay_model.ply.
 //
 //   Сборка: g++ -O2 -std=c++17 -pthread -Iapp/src/main/cpp tools/lf_replay.cpp app/src/main/cpp/lf_align.cpp \
@@ -18,6 +20,7 @@
 #include "lf_math.h"
 
 #include <cstdio>
+#include <deque>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -296,6 +299,26 @@ int main(int argc, char** argv) {
         }
         K.w = depth.w;
         K.h = depth.h;
+        if (const char* sp = std::getenv("LF_SUPPORT")) {   // фильтр согласия по прошлым картам (как вживую с 0.27)
+            struct Past { ImgF d; Cam K; Pose P; };
+            static std::deque<Past> past;
+            static long long keptAll = 0, ptsAll = 0;
+            std::vector<SupportMap> nb;
+            for (int back : {1, 2, 3, 4, 6, 8, 10, 12})
+                if ((int)past.size() >= back) {
+                    const Past& p = past[past.size() - back];
+                    nb.push_back({&p.d, p.K, p.P});
+                }
+            ImgF flt;
+            SupportStats sst;
+            supportFilter(depth, K, P, nb, (float)std::atof(sp), 2, flt, sst, 2);
+            past.push_back({depth, K, P});
+            if (past.size() > 12) past.pop_front();
+            keptAll += sst.kept;
+            ptsAll += sst.points;
+            if (id % 50 == 0) std::printf("   фильтр согласия: оставлено %.0f%%\n", 100.0 * keptAll / std::max(1LL, ptsAll));
+            depth = flt;
+        }
         std::vector<uint8_t> rgb;
         int cw, ch;
         std::snprintf(fn, sizeof fn, "%s/kf_%04d.ppm", dir.c_str(), id);

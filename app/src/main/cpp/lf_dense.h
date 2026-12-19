@@ -68,6 +68,22 @@ private:
     size_t at(int x, int y, int z) const { return ((size_t)z * N + y) * N + x; }
 };
 
+// Фильтр согласия карт (с 0.27; приём из FeedForward for LichtFeld Studio, check_support). Точка карты остаётся,
+// если соседние карты, которые её видят, согласны с её глубиной. Точка позади поверхности соседа заслонена и не в
+// счёт; точка перед ней (сосед видит сквозь неё дальше) — против. Нужно minAgree согласных, а если проверивших
+// меньше — все проверившие (края, которые больше никто не видел, остаются). Проверено повтором вплавления миски
+// и коробки: точек дальше 3 мм от уточнённой модели 28% → 22–24% и 72% → 62% (docs/hypotheses.md, Г-13).
+struct SupportMap {
+    const ImgF* depth = nullptr;   // глубина соседа (0 — нет), те же единицы, что у проверяемой карты
+    Cam K;                         // калибровка под размер его карты
+    Pose P;                        // мир → камера
+};
+struct SupportStats {
+    int points = 0, kept = 0, tested = 0;   // точек карты, оставлено, проверено хотя бы одним соседом
+};
+void supportFilter(const ImgF& depth, const Cam& K, const Pose& P, const std::vector<SupportMap>& nb, float tol,
+                   int minAgree, ImgF& out, SupportStats& st, int threads);
+
 bool writePlyMesh(const Mesh& m, const std::string& path, const std::string& comment = ""); // comment — ещё строки «comment …»
 // убрать оторванные куски: меньше minVerts вершин или меньше доли от самого большого куска
 void removeSmallPieces(Mesh& m, int minVerts, double fracOfLargest);

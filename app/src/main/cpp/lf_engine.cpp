@@ -846,6 +846,7 @@ void Engine::runJob(Job& j) {
     }
     const double t1 = nowMs();
     char alignNote[320] = "";
+    char supNote[96] = "";
     Sim3 TiUsed;            // с какой поправкой карта вплавлена (для записи кадров)
     int alignState = -1;    // −1 — не прикладывалась, 0 — не приложилась, 1 — приложилась
     bool fusedNow = false;
@@ -859,8 +860,10 @@ void Engine::runJob(Job& j) {
                 double e0 = 0, e1 = 0;
                 int used = 0;
                 if (alignToModel(depth, j.ref.K, j.ref.P, T, &e0, &e1, &used)) {
-                    corr_ = T;
-                    Ti = T;
+                    if (alignApply_) {
+                        corr_ = T;
+                        Ti = T;
+                    }
                     aligned_++;
                     std::snprintf(alignNote, sizeof alignNote, "; к модели: %.1f → %.1f мм по %d точкам, масштаб ×%.3f", e0 * 1000,
                                   e1 * 1000, used, corr_.s);
@@ -878,12 +881,19 @@ void Engine::runJob(Job& j) {
                 Kd.w = depth.w;
                 Kd.h = depth.h;
                 if (alignProjective(vol_, depth, Kd, j.ref.P, T, prm, as, cfg_.threads)) {
-                    alignState = 1;
-                    Ti = T;
-                    corr_ = blendToward(corr_, T, prm.drift, T.apply(as.pc));
+                    alignState = 1;   // сошлась (с 0.27 — только измерена, если подгонка не применяется)
                     aligned_++;
-                    std::snprintf(alignNote, sizeof alignNote, "; к модели: %.1f → %.1f мм по %d парам, шаг %.0f мм %.1f° ×%.3f, масштаб ×%.3f",
-                                  as.rms0 * 1000, as.rms1 * 1000, as.pairs, as.moveMm, as.rotDeg, as.scale, Ti.s);
+                    if (alignApply_) {
+                        Ti = T;
+                        corr_ = blendToward(corr_, T, prm.drift, T.apply(as.pc));
+                        std::snprintf(alignNote, sizeof alignNote,
+                                      "; к модели: %.1f → %.1f мм по %d парам, шаг %.0f мм %.1f° ×%.3f, масштаб ×%.3f", as.rms0 * 1000,
+                                      as.rms1 * 1000, as.pairs, as.moveMm, as.rotDeg, as.scale, Ti.s);
+                    } else {
+                        std::snprintf(alignNote, sizeof alignNote,
+                                      "; к модели (только мера): %.1f → %.1f мм по %d парам, шаг %.0f мм %.1f° ×%.3f", as.rms0 * 1000,
+                                      as.rms1 * 1000, as.pairs, as.moveMm, as.rotDeg, as.scale);
+                    }
                 } else {
                     alignState = 0;
                     alignRejected_++;
@@ -891,6 +901,29 @@ void Engine::runJob(Job& j) {
                                   as.why, as.pairs, as.pts, as.rms0 * 1000, as.rms1 * 1000, corr_.s);
                 }
             }
+        }
+        // Фильтр согласия по прошлым картам (0.27, Г-13): вплавляется отфильтрованная карта, в разбор пишется исходная.
+        // Соседи — в системе и масштабе слежения, как и сама карта (подгонка с 0.27 не применяется).
+        ImgF depthF;
+        if (supportTol_ > 0) {
+            Cam Kd = j.ref.K;
+            Kd.w = depth.w;
+            Kd.h = depth.h;
+            std::vector<SupportMap> nb;
+            for (int back : {1, 2, 3, 4, 6, 8, 10, 12})
+                if ((int)supportPast_.size() >= back) {
+                    const SupportPast& sp = supportPast_[supportPast_.size() - back];
+                    nb.push_back({&sp.d, sp.K, sp.P});
+                }
+            SupportStats sst;
+            supportFilter(depth, Kd, j.ref.P, nb, supportTol_, 2, depthF, sst, cfg_.threads);
+            supportPts_ += sst.points;
+            supportKept_ += sst.kept;
+            std::snprintf(supNote, sizeof supNote, "; согласие: оставлено %d из %d", sst.kept, sst.points);
+            supportPast_.push_back({depth, Kd, j.ref.P});
+            if (supportPast_.size() > 12) supportPast_.pop_front();
+        } else {
+            depthF = depth;
         }
         const size_t kfBytes = depth.d.size() * 3 + (j.rgb ? j.rgb->size() : 0) + 256;
         if (cfg_.anchors && !refuseOff_ && fusedBytes_ + kfBytes > (size_t)300 << 20) {
@@ -911,7 +944,7 @@ void Engine::runJob(Job& j) {
             fk.d.resize(depth.d.size());
             fk.wt.resize(depth.d.size());
             for (size_t q = 0; q < depth.d.size(); q++) {
-                fk.d[q] = (uint16_t)std::min(65535.f, std::max(0.f, depth.d[q] * 10000.f + 0.5f));
+                fk.d[q] = (uint16_t)std::min(65535.f, std::max(0.f, depthF.d[q] * 10000.f + 0.5f));   // после фильтра согласия
                 fk.wt[q] = (uint8_t)std::min(255.f, wimg.d[q] * 100.f + 0.5f);
             }
             fk.rgb = j.rgb;
@@ -921,17 +954,17 @@ void Engine::runJob(Job& j) {
         TiUsed = Ti;
         fusedNow = true;
         Pose Pm = Ti.mapPose(j.ref.P);
-        if (Ti.s != 1.0) for (float& d : depth.d) d *= (float)Ti.s;
+        if (Ti.s != 1.0) for (float& d : depthF.d) d *= (float)Ti.s;
         Cam Kc = K_;
-        vol_.integrate(depth, wimg, j.ref.K, Pm, *j.rgbFull, Kc, cfg_.threads);
+        vol_.integrate(depthF, wimg, j.ref.K, Pm, *j.rgbFull, Kc, cfg_.threads);
         depthMaps_++;
         if (wN) { wTypSum_ += wMean / wN; wTypN_++; }
         std::lock_guard<std::mutex> l(sm_);
         corrShown_ = corr_;
     }
     const double t2 = nowMs();
-    logf("глубина кадра %d: опор %d, диапазон %.3f–%.3f м, верных точек %d (отброшено проверкой %d), %.0f мс (сравнение %.0f, сглаживание %.0f), сшивание %.0f мс%s",
-         j.kf, (int)src.size(), dmin, dmax, ds.valid, ds.rejected, t1 - t0, ds.msCost, ds.msSgm, t2 - t1, alignNote);
+    logf("глубина кадра %d: опор %d, диапазон %.3f–%.3f м, верных точек %d (отброшено проверкой %d), %.0f мс (сравнение %.0f, сглаживание %.0f), сшивание %.0f мс%s%s",
+         j.kf, (int)src.size(), dmin, dmax, ds.valid, ds.rejected, t1 - t0, ds.msCost, ds.msSgm, t2 - t1, alignNote, supNote);
     logf("   вес взгляда: средний %.2f, смаз %.1f пкс (резкость %.2f)", wN ? wMean / wN : 0.0, j.blurPx, wBlur);
     if (cfg_.saveKF && !cfg_.workDir.empty()) {
         char name[256];
@@ -946,8 +979,9 @@ void Engine::runJob(Job& j) {
         if (FILE* fp = std::fopen(name, "wb")) {
             std::fprintf(fp, "P5\n%d %d\n65535\n", w, h);
             std::vector<uint8_t> b((size_t)w * h * 2);
-            // глубина — как посчитана (в масштабе слежения), без масштаба поправки
-            const double unS = fusedNow && TiUsed.s > 0 ? 1.0 / TiUsed.s : 1.0;
+            // глубина — как посчитана (в масштабе слежения): без масштаба поправки и без фильтра согласия
+            // (с 0.27 масштаб поправки умножается на копию карты для вплавления, исходная не меняется)
+            const double unS = 1.0;
             for (int i = 0; i < w * h; i++) {
                 int mm = (int)std::lround(depth.d[i] * unS * 1000);
                 mm = std::max(0, std::min(65535, mm));
@@ -1249,8 +1283,15 @@ std::string Engine::finish() {
                   "кадров %d (пропущено %d), ключевых %d, карт глубины %d, точек карты %d, вершин %d, треугольников %d, потерь %d",
                   s.frames, s.dropped, s.kfs, s.depthMaps, s.mapPoints, s.verts, s.tris, s.lostFrames);
     logf("ИТОГ: %s; файлы:%s", buf, saved.c_str());
-    logf("поправка дрейфа к концу: масштаб ×%.3f, поворот %.2f°, сдвиг %.1f мм; приложено карт %d, не приложилось %d",
-         corr_.s, angleOf(corr_.R) * DEG, norm(corr_.t) * 1000, aligned_, alignRejected_);
+    if (alignApply_)
+        logf("поправка дрейфа к концу: масштаб ×%.3f, поворот %.2f°, сдвиг %.1f мм; приложено карт %d, не приложилось %d",
+             corr_.s, angleOf(corr_.R) * DEG, norm(corr_.t) * 1000, aligned_, alignRejected_);
+    else
+        logf("подгонка к модели только измерялась (с 0.27 не применяется): сошлась бы у %d карт, не сошлась у %d",
+             aligned_, alignRejected_);
+    if (supportPts_ > 0)
+        logf("фильтр согласия: оставлено %.0f%% точек карт (допуск %.1f%% глубины, нужно 2 согласных соседа)",
+             100.0 * supportKept_ / supportPts_, supportTol_ * 100);
     return std::string(buf);
 }
 

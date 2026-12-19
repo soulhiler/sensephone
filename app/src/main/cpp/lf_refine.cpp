@@ -1,6 +1,8 @@
 // Уточнение модели после съёмки — см. lf_refine.h.
 #include "lf_refine.h"
 
+#include <deque>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -389,6 +391,89 @@ std::string refineScan(const RefineIn& in, bool* okOut) {
     int fused = 0, tried = 0;
     double msDepth = 0, msFuse = 0, wSum = 0, validSum = 0;
     long long wN = 0;
+    // Фильтр согласия карт перед вплавлением (с 0.27; приём из FeedForward, check_support, docs/hypotheses.md Г-13):
+    // карта ждёт, пока посчитаются 8 следующих, и сверяется с соседями с обеих сторон. Допуск мягче, чем вживую
+    // (3% против 1,5%): карты по снимкам и так точнее, и при 1,5% на коробке пропадает заметная часть стенок, а на
+    // миске — покрытие у эталонных точек (ближе 2 мм 81% → 77%); при 3% — 80%, наружный край чище. LF_SUPPORT=0 — без.
+    const float supTol = std::getenv("LF_SUPPORT") ? (float)std::atof(std::getenv("LF_SUPPORT")) : 0.03f;
+    static const int kOffs[] = {-8, -6, -4, -2, -1, 1, 2, 4, 6, 8};
+    const int kAhead = 8, kBehind = 8;
+    struct Win {
+        size_t q = 0;
+        ImgF depth, conf;
+        double med = 0;
+        double validFrac = 0;
+        std::vector<uint8_t> rgb;
+    };
+    std::deque<Win> win;          // посчитанные карты: до kBehind уже вплавленных, текущая и до kAhead ждущих
+    size_t nextFuse = 0;          // номер в win первой ещё не вплавленной
+    long long supPts = 0, supKept = 0;
+    auto fuseAt = [&](size_t wi) {
+        Win& it = win[wi];
+        RKF& k = kfs[reg[it.q]];
+        double ta = nowMs();
+        ImgF depthF;
+        if (supTol > 0) {
+            std::vector<SupportMap> nb;
+            for (int o : kOffs) {
+                const long j = (long)wi + o;
+                if (j < 0 || j >= (long)win.size()) continue;
+                const RKF& kj = kfs[reg[win[j].q]];
+                Cam Kj = kj.K;
+                Kj.w = win[j].depth.w;
+                Kj.h = win[j].depth.h;
+                nb.push_back({&win[j].depth, Kj, kj.P});
+            }
+            Cam Kd = k.K;
+            Kd.w = it.depth.w;
+            Kd.h = it.depth.h;
+            SupportStats sst;
+            supportFilter(it.depth, Kd, k.P, nb, supTol, 2, depthF, sst, in.threads);
+            supPts += sst.points;
+            supKept += sst.kept;
+        } else {
+            depthF = it.depth;
+        }
+        // вес взгляда — как в движке: уверенность совпадения × прямота взгляда × близость × резкость
+        const float wBlur = 1.f / (1.f + (float)(k.blur * k.blur) / 2.25f);
+        ImgF wimg;
+        wimg.alloc(depthF.w, depthF.h);
+        const Cam& K = k.K;
+        for (int y = 1; y < depthF.h - 1; y++)
+            for (int x = 1; x < depthF.w - 1; x++) {
+                const float z = depthF.at(x, y);
+                if (z <= 0) continue;
+                // наклон поверхности — по исходной карте (фильтр мог вырезать соседей точки)
+                const float zr = it.depth.at(x + 1, y), zl = it.depth.at(x - 1, y), zd = it.depth.at(x, y + 1), zu = it.depth.at(x, y - 1);
+                const V3 c = K.ray(x, y) * z;
+                const V3 dx = zr > 0 ? K.ray(x + 1, y) * zr - c : (zl > 0 ? c - K.ray(x - 1, y) * zl : V3());
+                const V3 dy = zd > 0 ? K.ray(x, y + 1) * zd - c : (zu > 0 ? c - K.ray(x, y - 1) * zu : V3());
+                const V3 n = cross(dx, dy);
+                const double nn = norm(n);
+                const float cosA = nn > 1e-12 ? (float)std::fabs(dot(n, c) / (nn * norm(c))) : 0.5f;
+                const float wAng = std::max(0.f, std::min(1.f, (cosA - 0.15f) / 0.85f));
+                const float rel = (float)(it.med / z);
+                const float wv = it.conf.at(x, y) * wAng * std::min(2.f, rel * rel) * wBlur;
+                wimg.d[(size_t)y * depthF.w + x] = wv;
+                if (wv > 0) { wSum += wv; wN++; }
+            }
+        validSum += it.validFrac;
+        vol.integrate(depthF, wimg, K, k.P, it.rgb, K, in.threads);
+        msFuse += nowMs() - ta;
+        k.fused = true;
+        fused++;
+    };
+    // вплавить всё, у чего уже посчитаны соседи впереди (или впереди больше ничего не будет)
+    auto fuseReady = [&](bool all) {
+        while (nextFuse < win.size() && (all || win.size() - 1 - nextFuse >= (size_t)kAhead)) {
+            fuseAt(nextFuse);
+            nextFuse++;
+            while (nextFuse > (size_t)kBehind) {   // старые соседи больше не нужны
+                win.pop_front();
+                nextFuse--;
+            }
+        }
+    };
     for (size_t q = 0; q < reg.size(); q++) {
         RKF& k = kfs[reg[q]];
         if (in.cancel && in.cancel->load()) {
@@ -421,34 +506,20 @@ std::string refineScan(const RefineIn& in, bool* okOut) {
                 std::fclose(fp);
             }
         }
-        ta = nowMs();
-        // вес взгляда — как в движке: уверенность совпадения × прямота взгляда × близость × резкость
-        const float wBlur = 1.f / (1.f + (float)(k.blur * k.blur) / 2.25f);
-        ImgF wimg;
-        wimg.alloc(depth.w, depth.h);
-        const Cam& K = k.K;
-        for (int y = 1; y < depth.h - 1; y++)
-            for (int x = 1; x < depth.w - 1; x++) {
-                const float z = depth.at(x, y);
-                if (z <= 0) continue;
-                const float zr = depth.at(x + 1, y), zl = depth.at(x - 1, y), zd = depth.at(x, y + 1), zu = depth.at(x, y - 1);
-                const V3 c = K.ray(x, y) * z;
-                const V3 dx = zr > 0 ? K.ray(x + 1, y) * zr - c : (zl > 0 ? c - K.ray(x - 1, y) * zl : V3());
-                const V3 dy = zd > 0 ? K.ray(x, y + 1) * zd - c : (zu > 0 ? c - K.ray(x, y - 1) * zu : V3());
-                const V3 n = cross(dx, dy);
-                const double nn = norm(n);
-                const float cosA = nn > 1e-12 ? (float)std::fabs(dot(n, c) / (nn * norm(c))) : 0.5f;
-                const float wAng = std::max(0.f, std::min(1.f, (cosA - 0.15f) / 0.85f));
-                const float rel = (float)(med / z);
-                const float wv = conf.at(x, y) * wAng * std::min(2.f, rel * rel) * wBlur;
-                wimg.d[(size_t)y * depth.w + x] = wv;
-                if (wv > 0) { wSum += wv; wN++; }
-            }
-        validSum += (double)ds.valid / (depth.w * depth.h);
-        vol.integrate(depth, wimg, K, k.P, rgbs[reg[q]], K, in.threads);
-        msFuse += nowMs() - ta;
-        k.fused = true;
-        fused++;
+        Win w;
+        w.q = q;
+        w.validFrac = (double)ds.valid / (depth.w * depth.h);
+        w.depth = std::move(depth);
+        w.conf = std::move(conf);
+        w.med = med;
+        w.rgb = rgbs[reg[q]];
+        win.push_back(std::move(w));
+        fuseReady(false);
+    }
+    fuseReady(true);
+    if (supTol > 0 && supPts > 0) {
+        std::snprintf(buf, sizeof buf, "; согласие карт: оставлено %.0f%% точек", 100.0 * supKept / supPts);
+        rep += buf;
     }
     if (in.progress) in.progress((int)reg.size(), (int)reg.size());
     Mesh m;

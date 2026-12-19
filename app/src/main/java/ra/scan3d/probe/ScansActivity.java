@@ -19,6 +19,7 @@ import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.io.BufferedInputStream;
 import java.io.InputStream;
@@ -257,8 +258,38 @@ public class ScansActivity extends Activity {
             row.addView(bSend, new LinearLayout.LayoutParams(lp));
             row.addView(bDel, new LinearLayout.LayoutParams(lp));
             card.addView(row);
+            if (s.razbor != null && s.model != null) {   // с 0.27: уточнить заново по кадрам из архива разбора
+                Button bRe = new Button(this);
+                bRe.setText("Уточнить заново (по кадрам из архива)");
+                bRe.setAllCaps(false);
+                bRe.setOnClickListener(v -> askRerefine(s));
+                card.addView(bRe);
+            }
             list.addView(card);
         }
+    }
+
+    // ================================================================ уточнить заново
+
+    private void askRerefine(Scan s) {
+        if (CaptureActivity.afterScan) {
+            Toast.makeText(this, "Сейчас обрабатывается скан " + title(CaptureActivity.busyName) + " — дождитесь конца", Toast.LENGTH_LONG).show();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Уточнить скан " + title(s.name) + " заново?")
+                .setMessage("Кадры и журнал возьмутся из архива разбора, расчёт — как в этой версии приложения. "
+                        + "Обычно 1–3 минуты, на трудной сцене — до 10. Если выйдет, модель в "
+                        + "папке скана заменится уточнённой, а прежняя ляжет в архив разбора. Новая съёмка в это время не "
+                        + "начинается; прервать — дважды «Старт» на экране съёмки.")
+                .setPositiveButton("Уточнить", (d, w) -> {
+                    if (!Rerefine.start(this, s.name, s.razbor.uri, s.model.uri))
+                        Toast.makeText(this, "Сейчас уже идёт обработка — дождитесь конца", Toast.LENGTH_LONG).show();
+                    else
+                        Toast.makeText(this, "Уточняю скан " + title(s.name) + " заново — ход виден вверху списка", Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("Отмена", null)
+                .show();
     }
 
     // ================================================================ отправить

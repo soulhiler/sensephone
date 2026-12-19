@@ -444,6 +444,51 @@ void Volume::extract(Mesh& out, float minW) const {
             }
 }
 
+void supportFilter(const ImgF& depth, const Cam& K, const Pose& P, const std::vector<SupportMap>& nb, float tol,
+                   int minAgree, ImgF& out, SupportStats& st, int threads) {
+    out.alloc(depth.w, depth.h);
+    const M3 Rt = P.R.t();
+    std::vector<int> pts(depth.h, 0), kept(depth.h, 0), tested(depth.h, 0);
+    parallelFor(depth.h, threads, [&](int y0, int y1) {
+        for (int y = y0; y < y1; y++) {
+            const float* dr = depth.row(y);
+            float* orow = out.row(y);
+            for (int x = 0; x < depth.w; x++) {
+                const float z = dr[x];
+                if (!(z > 0)) continue;
+                pts[y]++;
+                const V3 Xw = Rt * (K.ray(x, y) * (double)z - P.t);
+                int nTest = 0, nAgree = 0;
+                for (const SupportMap& m : nb) {
+                    if (!m.depth || m.depth->empty()) continue;
+                    const V3 Y = m.P.toCam(Xw);
+                    double u, v;
+                    if (!m.K.proj(Y, u, v)) continue;
+                    const int ui = (int)std::floor(u + 0.5), vi = (int)std::floor(v + 0.5);
+                    if (ui < 0 || vi < 0 || ui >= m.depth->w || vi >= m.depth->h) continue;
+                    const float dj = m.depth->at(ui, vi);
+                    if (!(dj > 0)) continue;
+                    const double delta = Y.z - dj, thr = tol * dj;
+                    if (delta > thr) continue;        // позади поверхности соседа — заслонена, не в счёт
+                    nTest++;
+                    if (std::fabs(delta) <= thr) nAgree++;
+                }
+                if (nTest) tested[y]++;
+                if (nAgree >= std::min(nTest, minAgree)) {
+                    orow[x] = z;
+                    kept[y]++;
+                }
+            }
+        }
+    });
+    st = SupportStats();
+    for (int y = 0; y < depth.h; y++) {
+        st.points += pts[y];
+        st.kept += kept[y];
+        st.tested += tested[y];
+    }
+}
+
 void removeSmallPieces(Mesh& m, int minVerts, double fracOfLargest) {
     const int nv = m.nv(), nf = m.nf();
     if (nv == 0) return;
